@@ -1,5 +1,6 @@
 package com.jarvis.mobile
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -37,6 +38,8 @@ class Assistente(
     private var ocupado = false
     private var pausado = false
     private var ultimaFala = ""
+    private var falaPendente: String? = null
+    private var contadorFalas = 0
 
     fun iniciar() {
         tts = TextToSpeech(context) { status ->
@@ -50,8 +53,8 @@ class Assistente(
         }
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) {}
-            override fun onDone(id: String?) { main.post { depoisDeFalar(id) } }
-            override fun onError(id: String?) { main.post { depoisDeFalar(id) } }
+            override fun onDone(id: String?) { main.post { concluirFala(id) } }
+            override fun onError(id: String?) { main.post { concluirFala(id) } }
         })
 
         aoMudarEstado(EstadoJarvis.ESPERA)
@@ -78,6 +81,7 @@ class Assistente(
     fun pausar() {
         pausado = true
         ocupado = false
+        falaPendente = null
         pararVigia()
         reconhecedor?.cancel()
         tts?.stop()
@@ -137,20 +141,18 @@ class Assistente(
 
     private fun ouvirComando() {
         if (pausado) return
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            responder("O reconhecimento de voz do Google não está disponível neste celular.")
-            return
-        }
         aoMudarEstado(EstadoJarvis.OUVINDO)
-        val r = reconhecedor ?: SpeechRecognizer.createSpeechRecognizer(context).also { reconhecedor = it }
+        val r = reconhecedor ?: criarReconhecedor().also { reconhecedor = it }
         r.setRecognitionListener(object : OuvinteAndroid {
-            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onReadyForSpeech(params: Bundle?) { aoMostrar("Pode falar...") }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() { aoMudarEstado(EstadoJarvis.INTERPRETANDO) }
             override fun onError(error: Int) {
-                aoMostrar("Não ouvi nada. Diga \"Jarvis\" de novo.")
+                aoMostrar(descreverErro(error) + "\nDiga \"Jarvis\" de novo.")
+                reconhecedor?.destroy()
+                reconhecedor = null
                 ocupado = false
                 ouvirPalavra()
             }
@@ -170,6 +172,30 @@ class Assistente(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR")
         }
         r.startListening(intent)
+    }
+
+    // Usa o reconhecimento do Google se existir (na Xiaomi o padrão pode ser outro)
+    private fun criarReconhecedor(): SpeechRecognizer {
+        val servicos = context.packageManager.queryIntentServices(
+            Intent("android.speech.RecognitionService"), 0
+        )
+        val google = servicos.firstOrNull { it.serviceInfo.packageName == "com.google.android.googlequicksearchbox" }
+        return if (google != null) {
+            SpeechRecognizer.createSpeechRecognizer(
+                context, ComponentName(google.serviceInfo.packageName, google.serviceInfo.name)
+            )
+        } else {
+            SpeechRecognizer.createSpeechRecognizer(context)
+        }
+    }
+
+    private fun descreverErro(codigo: Int): String = when (codigo) {
+        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Não ouvi nada."
+        SpeechRecognizer.ERROR_AUDIO -> "O microfone estava ocupado (erro 3)."
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Sem internet para entender o comando (erro $codigo)."
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "O reconhecimento estava ocupado (erro 8)."
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Sem permissão de microfone (erro 9)."
+        else -> "Erro no reconhecimento de voz (código $codigo)."
     }
 
     // ---------- 3) Respostas simples (a IA entra na Etapa 3) ----------
@@ -196,18 +222,29 @@ class Assistente(
 
     // ---------- Voz ----------
 
-    private fun falar(texto: String, id: String) {
+    private fun falar(texto: String, tipo: String) {
+        val id = tipo + (++contadorFalas)
+        falaPendente = id
         if (!ttsPronto) {
-            depoisDeFalar(id)
+            concluirFala(id)
             return
         }
         tts?.speak(texto, TextToSpeech.QUEUE_FLUSH, null, id)
+        // Garantia: se o aviso de "terminei de falar" não chegar, segue mesmo assim
+        main.postDelayed({ concluirFala(id) }, 2500L + texto.length * 90L)
     }
 
-    private fun depoisDeFalar(id: String?) {
+    private fun concluirFala(id: String?) {
+        if (id == null || falaPendente != id) return
+        falaPendente = null
+        depoisDeFalar(id)
+    }
+
+    private fun depoisDeFalar(id: String) {
         if (pausado) return
-        if (id == ID_CHAMADA) {
-            ouvirComando()
+        if (id.startsWith(ID_CHAMADA)) {
+            // pequena pausa para o microfone ser liberado
+            main.postDelayed({ ouvirComando() }, 400L)
         } else {
             ocupado = false
             ultimaFala = ""
