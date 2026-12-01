@@ -24,6 +24,9 @@ jobs:
           mv vosk-model-small-en-us-0.15 app/src/main/assets/model-en-us
           cat /proc/sys/kernel/random/uuid > app/src/main/assets/model-en-us/uuid
       - name: Compilar
+        env:
+          JARVIS_URL: ${{ secrets.JARVIS_URL }}
+          JARVIS_TOKEN: ${{ secrets.JARVIS_TOKEN }}
         run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
