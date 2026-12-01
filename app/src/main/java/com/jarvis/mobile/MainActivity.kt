@@ -1,8 +1,12 @@
 package com.jarvis.mobile
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -27,7 +31,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,6 +46,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+// Estados que a interface representa (seção 5 do projeto)
 enum class EstadoJarvis(val texto: String) {
     AGUARDANDO("Aguardando comando"),
     OUVINDO("Ouvindo..."),
@@ -58,16 +62,60 @@ private val Roxo = Color(0xFF7B4DFF)
 private val Fundo = Color(0xFF02040A)
 
 class MainActivity : ComponentActivity() {
+
+    private var estado by mutableStateOf(EstadoJarvis.ESPERA)
+    private var legenda by mutableStateOf("")
+    private var assistente: Assistente? = null
+
+    private val pedirMicrofone =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { permitido ->
+            if (permitido) iniciarAssistente()
+            else legenda = "Preciso do microfone para ouvir você. Toque na barra para permitir."
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { TelaJarvis() }
+        setContent {
+            TelaJarvis(estado = estado, legenda = legenda, aoTocar = {
+                val a = assistente
+                if (a != null) a.acordar() else pedirMicrofone.launch(Manifest.permission.RECORD_AUDIO)
+            })
+        }
+        if (temMicrofone()) iniciarAssistente()
+        else pedirMicrofone.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    private fun temMicrofone() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun iniciarAssistente() {
+        if (assistente != null) return
+        assistente = Assistente(
+            context = this,
+            aoMudarEstado = { estado = it },
+            aoMostrar = { legenda = it }
+        ).also { it.iniciar() }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        assistente?.retomar()
+    }
+
+    override fun onStop() {
+        assistente?.pausar()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        assistente?.encerrar()
+        super.onDestroy()
     }
 }
 
 @Composable
-fun TelaJarvis() {
-    var estado by remember { mutableStateOf(EstadoJarvis.AGUARDANDO) }
-
+fun TelaJarvis(estado: EstadoJarvis, legenda: String, aoTocar: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -108,19 +156,27 @@ fun TelaJarvis() {
             )
             Spacer(Modifier.height(16.dp))
             Text(estado.texto, color = Ciano, fontSize = 14.sp)
+            if (legenda.isNotBlank()) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    legenda,
+                    color = Color(0xFFB8C4D9),
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                    maxLines = 4
+                )
+            }
 
             Spacer(Modifier.weight(1f))
 
+            // Barra inferior: tocar chama o JARVIS
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(60.dp)
                     .background(Color(0x33FFFFFF), RoundedCornerShape(30.dp))
                     .border(1.dp, Color(0x55FFFFFF), RoundedCornerShape(30.dp))
-                    .clickable {
-                        val todos = EstadoJarvis.entries
-                        estado = todos[(estado.ordinal + 1) % todos.size]
-                    }
+                    .clickable { aoTocar() }
                     .padding(horizontal = 24.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -161,6 +217,7 @@ fun NucleoHolografico(estado: EstadoJarvis, modifier: Modifier = Modifier) {
         val c = center
         val r = size.minDimension / 2f * 0.62f * pulso
 
+        // halo externo
         drawCircle(
             Brush.radialGradient(
                 listOf(AzulForte.copy(alpha = 0.45f * brilho), Color.Transparent),
@@ -168,6 +225,7 @@ fun NucleoHolografico(estado: EstadoJarvis, modifier: Modifier = Modifier) {
             ),
             radius = r * 1.9f, center = c
         )
+        // esfera
         drawCircle(
             Brush.radialGradient(
                 listOf(Color(0xFF0B1A3A), Color(0xFF040814)),
@@ -175,6 +233,7 @@ fun NucleoHolografico(estado: EstadoJarvis, modifier: Modifier = Modifier) {
             ),
             radius = r, center = c
         )
+        // faixas luminosas girando
         rotate(giro, c) {
             drawArc(
                 brush = Brush.sweepGradient(
@@ -196,6 +255,7 @@ fun NucleoHolografico(estado: EstadoJarvis, modifier: Modifier = Modifier) {
                 style = Stroke(width = r * 0.09f, cap = StrokeCap.Round)
             )
         }
+        // borda fina
         drawCircle(Ciano.copy(alpha = 0.5f * brilho), radius = r, center = c, style = Stroke(2f))
     }
 }
