@@ -8,12 +8,26 @@ android {
     namespace = "com.jarvis.mobile"
     compileSdk = 35
 
+    // Assinatura fixa: permite instalar atualizações por cima
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     defaultConfig {
         applicationId = "com.jarvis.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 3
+        versionName = "0.3"
+
+        // Etapa 3: endereço e senha da função de IA (vêm dos Secrets do GitHub)
+        buildConfigField("String", "JARVIS_URL", "\"${System.getenv("JARVIS_URL") ?: ""}\"")
+        buildConfigField("String", "JARVIS_TOKEN", "\"${System.getenv("JARVIS_TOKEN") ?: ""}\"")
     }
 
     buildTypes {
@@ -30,6 +44,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
