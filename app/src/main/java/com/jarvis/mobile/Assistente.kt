@@ -21,6 +21,8 @@ import java.util.Locale
 import android.speech.RecognitionListener as OuvinteAndroid
 import org.vosk.android.RecognitionListener as OuvinteVosk
 
+data class VozInfo(val nome: String, val rotulo: String)
+
 class Assistente(
     private val context: Context,
     private val aoMudarEstado: (EstadoJarvis) -> Unit,
@@ -28,6 +30,7 @@ class Assistente(
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val ptBR = Locale("pt", "BR")
+    private val prefs = context.getSharedPreferences("jarvis", Context.MODE_PRIVATE)
 
     private var modelo: Model? = null
     private var vigia: SpeechService? = null
@@ -41,13 +44,14 @@ class Assistente(
     private var falaPendente: String? = null
     private var contadorFalas = 0
 
+    // Conversa recente (para a IA lembrar do contexto)
+    private val historico = mutableListOf<Pair<String, String>>()
+
     fun iniciar() {
         tts = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 tts?.language = ptBR
-                tts?.setPitch(0.8f)
-                tts?.setSpeechRate(0.95f)
-                escolherVozMasculina()
+                aplicarVoz()
                 ttsPronto = true
             }
         }
@@ -161,8 +165,7 @@ class Assistente(
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull().orEmpty()
                 ultimaFala = fala
-                aoMudarEstado(EstadoJarvis.EXECUTANDO)
-                responder(pensar(fala))
+                tratarFala(fala)
             }
             override fun onPartialResults(partialResults: Bundle?) {}
             override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -198,72 +201,13 @@ class Assistente(
         else -> "Erro no reconhecimento de voz (código $codigo)."
     }
 
-    // ---------- 3) Respostas simples (a IA entra na Etapa 3) ----------
+    // ---------- 3) Entender: primeiro no celular, depois na IA ----------
 
-    private fun pensar(fala: String): String {
-        val f = fala.lowercase(ptBR)
-        val agora = Date()
-        return when {
-            f.isBlank() -> "Não entendi. Pode repetir?"
-            "hora" in f -> "Agora são " + SimpleDateFormat("HH:mm", ptBR).format(agora) + "."
-            "dia" in f || "data" in f ->
-                "Hoje é " + SimpleDateFormat("EEEE, d 'de' MMMM", ptBR).format(agora) + "."
-            "quem é você" in f || "seu nome" in f -> "Eu sou o JARVIS, seu assistente pessoal."
-            "obrigad" in f -> "Às ordens."
-            else -> "Ouvi: $fala. Na próxima etapa vou conseguir responder isso com inteligência artificial."
-        }
-    }
-
-    private fun responder(texto: String) {
-        aoMostrar(if (ultimaFala.isBlank()) "JARVIS: $texto" else "Você: $ultimaFala\nJARVIS: $texto")
-        aoMudarEstado(EstadoJarvis.RESPONDENDO)
-        falar(texto, ID_RESPOSTA)
-    }
-
-    // ---------- Voz ----------
-
-    private fun falar(texto: String, tipo: String) {
-        val id = tipo + (++contadorFalas)
-        falaPendente = id
-        if (!ttsPronto) {
-            concluirFala(id)
+    private fun tratarFala(fala: String) {
+        val local = comandoLocal(fala)
+        if (local != null) {
+            aoMudarEstado(EstadoJarvis.EXECUTANDO)
+            responder(local)
             return
         }
-        tts?.speak(texto, TextToSpeech.QUEUE_FLUSH, null, id)
-        // Garantia: se o aviso de "terminei de falar" não chegar, segue mesmo assim
-        main.postDelayed({ concluirFala(id) }, 2500L + texto.length * 90L)
-    }
-
-    private fun concluirFala(id: String?) {
-        if (id == null || falaPendente != id) return
-        falaPendente = null
-        depoisDeFalar(id)
-    }
-
-    private fun depoisDeFalar(id: String) {
-        if (pausado) return
-        if (id.startsWith(ID_CHAMADA)) {
-            // pequena pausa para o microfone ser liberado
-            main.postDelayed({ ouvirComando() }, 400L)
-        } else {
-            ocupado = false
-            ultimaFala = ""
-            ouvirPalavra()
-        }
-    }
-
-    private fun escolherVozMasculina() {
-        val vozes = try { tts?.voices } catch (e: Exception) { null } ?: return
-        val brasileiras = vozes.filter {
-            it.locale.language == "pt" && it.locale.country == "BR" && !it.isNetworkConnectionRequired
-        }
-        val masculina = brasileiras.firstOrNull { it.name.contains("ptd") }
-            ?: brasileiras.firstOrNull { it.name.contains("male", ignoreCase = true) && !it.name.contains("female", ignoreCase = true) }
-        masculina?.let { tts?.voice = it }
-    }
-
-    companion object {
-        private const val ID_CHAMADA = "chamada"
-        private const val ID_RESPOSTA = "resposta"
-    }
-}
+        aoMudarEstado(EstadoJarvi
