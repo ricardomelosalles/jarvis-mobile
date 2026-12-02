@@ -31,6 +31,7 @@ class Assistente(
     private val main = Handler(Looper.getMainLooper())
     private val ptBR = Locale("pt", "BR")
     private val prefs = context.getSharedPreferences("jarvis", Context.MODE_PRIVATE)
+    private val acoes = Acoes(context)
 
     private var modelo: Model? = null
     private var vigia: SpeechService? = null
@@ -43,6 +44,11 @@ class Assistente(
     private var ultimaFala = ""
     private var falaPendente: String? = null
     private var contadorFalas = 0
+
+    // Ações no celular (Etapa 4)
+    private var acaoDepois: (() -> Unit)? = null
+    private var acaoConfirmar: (() -> Unit)? = null
+    private var esperandoConfirmacao = false
 
     // Conversa recente (para a IA lembrar do contexto)
     private val historico = mutableListOf<Pair<String, String>>()
@@ -86,6 +92,9 @@ class Assistente(
         pausado = true
         ocupado = false
         falaPendente = null
+        acaoDepois = null
+        acaoConfirmar = null
+        esperandoConfirmacao = false
         pararVigia()
         reconhecedor?.cancel()
         tts?.stop()
@@ -154,6 +163,10 @@ class Assistente(
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() { aoMudarEstado(EstadoJarvis.INTERPRETANDO) }
             override fun onError(error: Int) {
+                if (esperandoConfirmacao) {
+                    esperandoConfirmacao = false
+                    acaoConfirmar = null
+                }
                 aoMostrar(descreverErro(error) + "\nDiga \"Jarvis\" de novo.")
                 reconhecedor?.destroy()
                 reconhecedor = null
@@ -204,6 +217,10 @@ class Assistente(
     // ---------- 3) Entender: primeiro no celular, depois na IA ----------
 
     private fun tratarFala(fala: String) {
+        if (esperandoConfirmacao) {
+            confirmar(fala)
+            return
+        }
         val local = comandoLocal(fala)
         if (local != null) {
             aoMudarEstado(EstadoJarvis.EXECUTANDO)
@@ -216,15 +233,51 @@ class Assistente(
         IA.perguntar(pedido) { resultado ->
             if (pausado) return@perguntar
             resultado
-                .onSuccess { resposta ->
-                    historico.add("user" to fala)
-                    historico.add("assistant" to resposta)
-                    while (historico.size > 20) historico.removeAt(0)
-                    responder(resposta)
+                .onSuccess { r ->
+                    val acao = r.acao
+                    if (acao != null) {
+                        val res = acoes.executar(acao, r.dados)
+                        guardar(fala, res.fala)
+                        aoMudarEstado(EstadoJarvis.EXECUTANDO)
+                        if (res.confirmarAntes && res.executar != null) {
+                            acaoConfirmar = res.executar
+                            esperandoConfirmacao = true
+                            aoMostrar("Você: $fala\nJARVIS: ${res.fala}")
+                            falar(res.fala, ID_CONFIRMA)
+                        } else {
+                            acaoDepois = res.executar
+                            responder(res.fala)
+                        }
+                    } else {
+                        guardar(fala, r.texto)
+                        responder(r.texto)
+                    }
                 }
                 .onFailure { erro ->
                     responder("Não consegui falar com a inteligência artificial: ${erro.message}")
                 }
+        }
+    }
+
+    private fun guardar(fala: String, resposta: String) {
+        historico.add("user" to fala)
+        historico.add("assistant" to resposta)
+        while (historico.size > 20) historico.removeAt(0)
+    }
+
+    // Resposta ao "Ligo para Fulano?"
+    private fun confirmar(fala: String) {
+        esperandoConfirmacao = false
+        val f = " " + fala.lowercase(ptBR).replace(Regex("[^\\p{L}\\p{N} ]"), " ") + " "
+        val sim = listOf(" sim ", " pode ", " liga ", " ligue ", " isso ", " confirma", " claro ", " manda ", " ok ")
+            .any { it in f } && " não " !in f
+        val acao = acaoConfirmar
+        acaoConfirmar = null
+        if (sim && acao != null) {
+            acaoDepois = acao
+            responder("Certo.")
+        } else {
+            responder("Tudo bem, cancelei.")
         }
     }
 
@@ -276,12 +329,15 @@ class Assistente(
 
     private fun depoisDeFalar(id: String) {
         if (pausado) return
-        if (id.startsWith(ID_CHAMADA)) {
+        if (id.startsWith(ID_CHAMADA) || id.startsWith(ID_CONFIRMA)) {
             // pequena pausa para o microfone ser liberado
             main.postDelayed({ ouvirComando() }, 400L)
         } else {
             ocupado = false
             ultimaFala = ""
+            val acao = acaoDepois
+            acaoDepois = null
+            if (acao != null) acao()
             ouvirPalavra()
         }
     }
@@ -354,5 +410,6 @@ class Assistente(
         private const val ID_CHAMADA = "chamada"
         private const val ID_RESPOSTA = "resposta"
         private const val ID_TESTE = "teste"
+        private const val ID_CONFIRMA = "confirma"
     }
 }
