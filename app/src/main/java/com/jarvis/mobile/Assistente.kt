@@ -342,4 +342,195 @@ class Assistente(
             Regex("(\\d+)\\s*min").find(t)?.let { seg += it.groupValues[1].toInt() * 60 }
             Regex("(\\d+)\\s*seg").find(t)?.let { seg += it.groupValues[1].toInt() }
             if ("meia hora" in t) seg += 1800
-            if (seg > 0) return "timer" to JSONO
+            if (seg > 0) return "timer" to JSONObject().put("segundos", seg)
+        }
+
+        if (Regex("\\b(alarme|despertador|me acorda|me acorde)\\b").containsMatchIn(f)) {
+            val t = numerosPorExtenso(f)
+            // "daqui a 10 minutos" e outros casos complicados ficam com a IA
+            if ("daqui" in t || "minuto" in t || "amanhã" in t) return null
+            val m = Regex("(\\d{1,2})(?:\\s*(?::|h|horas?)\\s*(\\d{2})?)?").find(t) ?: return null
+            var hora = m.groupValues[1].toInt()
+            var minuto = m.groupValues[2].toIntOrNull() ?: 0
+            if ("e meia" in t) minuto = 30
+            if (hora < 12 && ("da tarde" in t || "da noite" in t)) hora += 12
+            if (hora in 0..23 && minuto in 0..59) {
+                return "alarme" to JSONObject().put("hora", hora).put("minuto", minuto)
+            }
+        }
+        return null
+    }
+
+    private fun numerosPorExtenso(t: String): String {
+        val mapa = mapOf(
+            "um" to "1", "uma" to "1", "dois" to "2", "duas" to "2", "três" to "3", "tres" to "3",
+            "quatro" to "4", "cinco" to "5", "seis" to "6", "sete" to "7", "oito" to "8",
+            "nove" to "9", "dez" to "10", "onze" to "11", "doze" to "12", "quinze" to "15",
+            "vinte" to "20", "trinta" to "30", "quarenta" to "40", "cinquenta" to "50"
+        )
+        return t.split(" ").joinToString(" ") { mapa[it] ?: it }
+    }
+
+    private fun guardar(fala: String, resposta: String) {
+        historico.add("user" to fala)
+        historico.add("assistant" to resposta)
+        while (historico.size > 20) historico.removeAt(0)
+    }
+
+    // Resposta ao "Ligo para Fulano?"
+    private fun confirmar(fala: String) {
+        esperandoConfirmacao = false
+        val f = " " + fala.lowercase(ptBR).replace(Regex("[^\\p{L}\\p{N} ]"), " ") + " "
+        val sim = listOf(" sim ", " pode ", " liga ", " ligue ", " isso ", " confirma", " claro ", " manda ", " ok ")
+            .any { it in f } && " não " !in f
+        val acao = acaoConfirmar
+        acaoConfirmar = null
+        if (sim && acao != null) {
+            acaoDepois = acao
+            responder("Certo.")
+        } else {
+            responder("Tudo bem, cancelei.")
+        }
+    }
+
+    // Comandos resolvidos no próprio celular (rápidos e sem gastar crédito)
+    private fun comandoLocal(fala: String): String? {
+        val f = fala.lowercase(ptBR)
+        val agora = Date()
+        return when {
+            f.isBlank() -> "Não entendi. Pode repetir?"
+            "que horas" in f || f.trim() == "hora" || "horas são" in f ->
+                "Agora são " + SimpleDateFormat("HH:mm", ptBR).format(agora) + "."
+            "que dia é hoje" in f || "qual a data" in f || "data de hoje" in f ->
+                "Hoje é " + SimpleDateFormat("EEEE, d 'de' MMMM", ptBR).format(agora) + "."
+            ("muda" in f || "mude" in f || "troca" in f || "troque" in f || "outra" in f || "próxima" in f) && "voz" in f ->
+                proximaVoz()
+            "esquece" in f && "conversa" in f -> {
+                historico.clear()
+                "Pronto, comecei uma conversa nova."
+            }
+            else -> null
+        }
+    }
+
+    private fun responder(texto: String) {
+        aoMostrar((if (ultimaFala.isBlank()) "JARVIS: $texto" else "Você: $ultimaFala\nJARVIS: $texto") + tempo())
+        inicioPedido = 0L
+        aoMudarEstado(EstadoJarvis.RESPONDENDO)
+        falar(texto, ID_RESPOSTA)
+    }
+
+    // ---------- Voz ----------
+
+    private fun falar(texto: String, tipo: String) {
+        val id = tipo + (++contadorFalas)
+        falaPendente = id
+        if (!ttsPronto) {
+            concluirFala(id)
+            return
+        }
+        tts?.speak(texto, TextToSpeech.QUEUE_FLUSH, null, id)
+        // Garantia: se o aviso de "terminei de falar" não chegar, segue mesmo assim
+        main.postDelayed({ concluirFala(id) }, 2500L + texto.length * 90L)
+    }
+
+    private fun concluirFala(id: String?) {
+        if (id == null || falaPendente != id) return
+        falaPendente = null
+        depoisDeFalar(id)
+    }
+
+    private fun depoisDeFalar(id: String) {
+        if (pausado) return
+        if (id.startsWith(ID_CHAMADA) || id.startsWith(ID_CONFIRMA)) {
+            // pequena pausa para o microfone ser liberado
+            main.postDelayed({ ouvirComando() }, 150L)
+        } else {
+            ocupado = false
+            ultimaFala = ""
+            soltarFone()
+            val acao = acaoDepois
+            acaoDepois = null
+            if (acao != null) acao()
+            ouvirPalavra()
+        }
+    }
+
+    private fun soltarFone() {
+        if (viaFone) {
+            viaFone = false
+            Fone.desligarMicrofone(context)
+        }
+    }
+
+    // ---------- Escolha de voz (tela "Voz" e comando "muda a voz") ----------
+
+    fun vozes(): List<VozInfo> {
+        val lista = try { tts?.voices?.toList() } catch (e: Exception) { null } ?: return emptyList()
+        return lista
+            .filter { it.locale.language == "pt" && it.locale.country == "BR" }
+            .sortedWith(compareBy({ it.isNetworkConnectionRequired }, { it.name }))
+            .mapIndexed { i, v ->
+                VozInfo(v.name, "Voz ${i + 1}" + if (v.isNetworkConnectionRequired) " · precisa de internet" else " · offline")
+            }
+    }
+
+    fun vozAtual(): String? = try { tts?.voice?.name } catch (e: Exception) { null }
+    fun tom(): Float = prefs.getFloat("tom", 0.8f)
+    fun velocidade(): Float = prefs.getFloat("velocidade", 0.95f)
+
+    fun escolherVoz(nome: String) {
+        prefs.edit().putString("voz", nome).apply()
+        aplicarVoz()
+        testarVoz()
+    }
+
+    fun ajustar(tom: Float, velocidade: Float) {
+        prefs.edit().putFloat("tom", tom).putFloat("velocidade", velocidade).apply()
+        aplicarVoz()
+    }
+
+    fun testarVoz() {
+        if (ocupado || pausado || !ttsPronto) return
+        ocupado = true
+        pararVigia()
+        aoMudarEstado(EstadoJarvis.RESPONDENDO)
+        falar("Olá, Ricardo. Esta é a minha voz.", ID_TESTE)
+    }
+
+    private fun proximaVoz(): String {
+        val lista = vozes()
+        if (lista.size < 2) return "Não encontrei outras vozes em português neste celular."
+        val atual = lista.indeexOfFirst { it.nome == vozAtual() }
+        val nova = lista[(atual + 1) % lista.size]
+        prefs.edit().putString("voz", nova.nome).apply()
+        aplicarVoz()
+        return "Pronto, mudei para a " + nova.rotulo.substringBefore(" ·").lowercase(ptBR) + ". Gostou?"
+    }
+
+    private fun aplicarVoz() {
+        val t = tts ?: return
+        val salva = prefs.getString("voz", null)
+        val voz = try { t.voices?.firstOrNull { it.name == salva } } catch (e: Exception) { null }
+        if (voz != null) t.voice = voz else escolherVozMasculina()
+        t.setPitch(tom())
+        t.setSpeechRate(velocidade())
+    }
+
+    private fun escolherVozMasculina() {
+        val vozes = try { tts?.voices } catch (e: Exception) { null } ?: return
+        val brasileiras = vozes.filter {
+            it.locale.language == "pt" && it.locale.country == "BR" && !it.isNetworkConnectionRequired
+        }
+        val masculina = brasileiras.firstOrNull { it.name.contains("ptd") }
+            ?: brasileiras.firstOrNull { it.name.contains("male", ignoreCase = true) && !it.name.contains("female", ignoreCase = true) }
+        masculina?.let { tts?.voice = it }
+    }
+
+    companion object {
+        private const val ID_CHAMADA = "chamada"
+        private const val ID_RESPOSTA = "resposta"
+        private const val ID_TESTE = "teste"
+        private const val ID_CONFIRMA = "confirma"
+    }
+}
