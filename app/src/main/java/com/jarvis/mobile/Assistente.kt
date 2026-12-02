@@ -501,7 +501,7 @@ class Assistente(
     private fun proximaVoz(): String {
         val lista = vozes()
         if (lista.size < 2) return "Não encontrei outras vozes em português neste celular."
-        val atual = lista.indeexOfFirst { it.nome == vozAtual() }
+        val atual = lista.indexOfFirst { it.nome == vozAtual() }
         val nova = lista[(atual + 1) % lista.size]
         prefs.edit().putString("voz", nova.nome).apply()
         aplicarVoz()
