@@ -3,6 +3,7 @@ package com.jarvis.mobile
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -86,14 +87,35 @@ class Assistente(
         )
     }
 
+    fun pronto(): Boolean = modelo != null && ttsPronto
+
     // Chamado ao tocar na barra, ao ouvir "Jarvis" ou pelo botão do fone
     fun acordar(viaFone: Boolean = false) {
-        if (ocupado || pausado) return
+        if (pausado) {
+            aoMostrar("O JARVIS está pausado. Toque na barra para retomar.")
+            return
+        }
+        if (ocupado) return
         ocupado = true
         pararVigia()
-        if (viaFone) this.viaFone = Fone.ligarMicrofone(context)
         aoMudarEstado(EstadoJarvis.RESPONDENDO)
-        falar("Sim?", ID_CHAMADA)
+        if (!viaFone) {
+            falar("Sim?", ID_CHAMADA)
+            return
+        }
+        this.viaFone = Fone.ligarMicrofone(context)
+        aoMostrar(if (this.viaFone) "Ouvindo pelo fone..." else "Não consegui ligar o microfone do fone. Usando o do celular.")
+        audioNoFone(this.viaFone)
+        // espera o fone entrar no "modo de voz" antes de falar
+        main.postDelayed({ falar("Sim?", ID_CHAMADA) }, if (this.viaFone) 1000L else 0L)
+    }
+
+    // No modo de voz do fone, a fala precisa sair pelo canal de chamada (senão fica muda)
+    private fun audioNoFone(ligado: Boolean) {
+        val uso = if (ligado) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_ASSISTANT
+        tts?.setAudioAttributes(
+            AudioAttributes.Builder().setUsage(uso).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+        )
     }
 
     fun pausar() {
@@ -460,6 +482,7 @@ class Assistente(
         if (viaFone) {
             viaFone = false
             Fone.desligarMicrofone(context)
+            audioNoFone(false)
         }
     }
 
