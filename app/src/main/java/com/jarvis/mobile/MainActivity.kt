@@ -1,8 +1,13 @@
 package com.jarvis.mobile
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -77,15 +82,14 @@ private val Fundo = Color(0xFF02040A)
 
 class MainActivity : ComponentActivity() {
 
-    private var estado by mutableStateOf(EstadoJarvis.ESPERA)
-    private var legenda by mutableStateOf("")
-    private var assistente: Assistente? = null
     private var painelVoz by mutableStateOf(false)
+    private var avisos by mutableStateOf<List<Pair<String, () -> Unit>>>(emptyList())
 
-    private val pedirMicrofone =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { permitido ->
-            if (permitido) iniciarAssistente()
-            else legenda = "Preciso do microfone para ouvir você. Toque na barra para permitir."
+    private val pedirPermissoes =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            if (temPermissao(Manifest.permission.RECORD_AUDIO)) ligarServico()
+            else Painel.legenda = "Preciso do microfone para ouvir você. Toque na barra para permitir."
+            atualizarAvisos()
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -93,55 +97,92 @@ class MainActivity : ComponentActivity() {
         setContent {
             Box(Modifier.fillMaxSize()) {
                 TelaJarvis(
-                    estado = estado,
-                    legenda = legenda,
-                    aoTocar = {
-                        val a = assistente
-                        if (a != null) a.acordar() else pedirMicrofone.launch(Manifest.permission.RECORD_AUDIO)
-                    },
-                    aoAbrirVoz = { if (assistente != null) painelVoz = true }
+                    estado = Painel.estado,
+                    legenda = Painel.legenda,
+                    avisos = avisos,
+                    aoTocar = { tocarNaBarra() },
+                    aoAbrirVoz = { if (Painel.assistente != null) painelVoz = true }
                 )
-                val a = assistente
+                val a = Painel.assistente
                 if (painelVoz && a != null) {
                     PainelVoz(assistente = a, aoFechar = { painelVoz = false })
                 }
             }
         }
-        if (temMicrofone()) iniciarAssistente()
-        else pedirMicrofone.launch(Manifest.permission.RECORD_AUDIO)
+        pedirTudo()
     }
 
-    private fun temMicrofone() =
-        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-
-    private fun iniciarAssistente() {
-        if (assistente != null) return
-        assistente = Assistente(
-            context = this,
-            aoMudarEstado = { estado = it },
-            aoMostrar = { legenda = it }
-        ).also { it.iniciar() }
+    override fun onResume() {
+        super.onResume()
+        atualizarAvisos()
     }
 
-    override fun onStart() {
-        super.onStart()
-        assistente?.retomar()
+    private fun tocarNaBarra() {
+        val a = Painel.assistente
+        when {
+            !temPermissao(Manifest.permission.RECORD_AUDIO) -> pedirTudo()
+            a == null -> ligarServico()
+            Painel.pausadoPeloUsuario -> enviarAoServico(JarvisServico.ACAO_RETOMAR)
+            else -> a.acordar()
+        }
     }
 
-    override fun onStop() {
-        assistente?.pausar()
-        super.onStop()
+    private fun pedirTudo() {
+        val lista = mutableListOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.CALL_PHONE
+        )
+        if (Build.VERSION.SDK_INT >= 33) lista.add(Manifest.permission.POST_NOTIFICATIONS)
+        val faltando = lista.filter { !temPermissao(it) }
+        if (faltando.isEmpty()) ligarServico() else pedirPermissoes.launch(faltando.toTypedArray())
     }
 
-    override fun onDestroy() {
-        assistente?.encerrar()
-        super.onDestroy()
+    private fun ligarServico() {
+        ContextCompat.startForegroundService(this, Intent(this, JarvisServico::class.java))
+    }
+
+    private fun enviarAoServico(acao: String) {
+        ContextCompat.startForegroundService(this, Intent(this, JarvisServico::class.java).setAction(acao))
+    }
+
+    private fun temPermissao(p: String) =
+        ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
+
+    // Ajustes que o Android não pede sozinho, mas o segundo plano precisa
+    private fun atualizarAvisos() {
+        val lista = mutableListOf<Pair<String, () -> Unit>>()
+        if (!Settings.canDrawOverlays(this)) {
+            lista.add("Permitir abrir apps em segundo plano" to {
+                abrirAjuste(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            })
+        }
+        val energia = getSystemService(PowerManager::class.java)
+        if (!energia.isIgnoringBatteryOptimizations(packageName)) {
+            lista.add("Liberar a bateria para o JARVIS" to {
+                abrirAjuste(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+            })
+        }
+        avisos = lista
+    }
+
+    private fun abrirAjuste(intent: Intent) {
+        try {
+            startActivity(intent)
+        } catch (e: Exception) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }
     }
 }
 
 @Composable
-fun TelaJarvis(estado: EstadoJarvis, legenda: String, aoTocar: () -> Unit, aoAbrirVoz: () -> Unit) {
+fun TelaJarvis(
+    estado: EstadoJarvis,
+    legenda: String,
+    avisos: List<Pair<String, () -> Unit>>,
+    aoTocar: () -> Unit,
+    aoAbrirVoz: () -> Unit
+) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -213,6 +254,22 @@ fun TelaJarvis(estado: EstadoJarvis, legenda: String, aoTocar: () -> Unit, aoAbr
             }
 
             Spacer(Modifier.weight(1f))
+
+            // Ajustes pendentes para o segundo plano
+            avisos.forEach { (texto, acao) ->
+                Text(
+                    "⚠ $texto",
+                    color = Color(0xFFFFD27A),
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, Color(0x66FFD27A), RoundedCornerShape(16.dp))
+                        .clickable { acao() }
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                )
+                Spacer(Modifier.height(8.dp))
+            }
 
             // Barra inferior: tocar chama o JARVIS
             Row(
