@@ -1,7 +1,7 @@
 package com.jarvis.mobile
 
 import android.Manifest
-import android.app.Activity
+import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -10,7 +10,6 @@ import android.net.Uri
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.text.Normalizer
@@ -28,7 +27,16 @@ class Acoes(private val context: Context) {
 
     private data class Contato(val nome: String, val numero: String)
 
-    fun executar(acao: String, d: JSONObject): ResultadoAcao = when (acao) {
+    fun executar(acao: String, d: JSONObject): ResultadoAcao {
+        val r = escolher(acao, d)
+        val sensivel = acao !in listOf("alarme", "timer")
+        // Com a tela bloqueada, avisa que vai pedir a digital (a ligação avisa depois do "sim")
+        return if (sensivel && r.executar != null && !r.confirmarAntes && telaBloqueada()) {
+            r.copy(fala = r.fala + " Confirme com a digital.")
+        } else r
+    }
+
+    private fun escolher(acao: String, d: JSONObject): ResultadoAcao = when (acao) {
         "ligar" -> ligar(d.optString("contato"))
         "whatsapp" -> whatsapp(d.optString("contato"), d.optString("mensagem"))
         "criar_nota" -> criarNota(d.optString("titulo"), d.optString("texto"))
@@ -43,8 +51,7 @@ class Acoes(private val context: Context) {
 
     private fun ligar(nome: String): ResultadoAcao {
         if (!temPermissao(Manifest.permission.CALL_PHONE) || !temPermissao(Manifest.permission.READ_CONTACTS)) {
-            pedirPermissoes(Manifest.permission.CALL_PHONE, Manifest.permission.READ_CONTACTS)
-            return ResultadoAcao("Preciso da permissão de contatos e de ligações. Permita e me peça de novo.")
+            return ResultadoAcao("Preciso da permissão de contatos e de ligações. Abra o JARVIS, permita e me peça de novo.")
         }
         val c = buscarContato(nome) ?: return ResultadoAcao("Não encontrei $nome nos seus contatos.")
         return ResultadoAcao(
@@ -60,8 +67,7 @@ class Acoes(private val context: Context) {
 
     private fun whatsapp(nome: String, mensagem: String): ResultadoAcao {
         if (!temPermissao(Manifest.permission.READ_CONTACTS)) {
-            pedirPermissoes(Manifest.permission.READ_CONTACTS)
-            return ResultadoAcao("Preciso da permissão de contatos. Permita e me peça de novo.")
+            return ResultadoAcao("Preciso da permissão de contatos. Abra o JARVIS, permita e me peça de novo.")
         }
         val c = buscarContato(nome) ?: return ResultadoAcao("Não encontrei $nome nos seus contatos.")
         var numero = c.numero.filter { it.isDigit() }.trimStart('0')
@@ -115,7 +121,7 @@ class Acoes(private val context: Context) {
                     putExtra(AlarmClock.EXTRA_MINUTES, minuto)
                     if (rotulo.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, rotulo)
                     putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                })
+                }, sensivel = false)
             }
         )
     }
@@ -136,7 +142,7 @@ class Acoes(private val context: Context) {
                     putExtra(AlarmClock.EXTRA_LENGTH, segundos)
                     if (rotulo.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, rotulo)
                     putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                })
+                }, sensivel = false)
             }
         )
     }
@@ -244,11 +250,20 @@ class Acoes(private val context: Context) {
     private fun temPermissao(p: String) =
         ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
 
-    private fun pedirPermissoes(vararg p: String) {
-        (context as? Activity)?.let { ActivityCompat.requestPermissions(it, arrayOf(*p), 77) }
+    fun telaBloqueada(): Boolean =
+        context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+
+    // Ações sensíveis com a tela bloqueada pedem a digital antes
+    private fun abrir(intent: Intent, sensivel: Boolean = true) {
+        if (sensivel && telaBloqueada()) {
+            Desbloqueio.acao = { iniciar(intent) }
+            iniciar(Intent(context, DesbloqueioActivity::class.java))
+        } else {
+            iniciar(intent)
+        }
     }
 
-    private fun abrir(intent: Intent) {
+    private fun iniciar(intent: Intent) {
         try {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
