@@ -17,6 +17,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,13 +25,25 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -66,6 +80,7 @@ class MainActivity : ComponentActivity() {
     private var estado by mutableStateOf(EstadoJarvis.ESPERA)
     private var legenda by mutableStateOf("")
     private var assistente: Assistente? = null
+    private var painelVoz by mutableStateOf(false)
 
     private val pedirMicrofone =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { permitido ->
@@ -76,10 +91,21 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            TelaJarvis(estado = estado, legenda = legenda, aoTocar = {
+            Box(Modifier.fillMaxSize()) {
+                TelaJarvis(
+                    estado = estado,
+                    legenda = legenda,
+                    aoTocar = {
+                        val a = assistente
+                        if (a != null) a.acordar() else pedirMicrofone.launch(Manifest.permission.RECORD_AUDIO)
+                    },
+                    aoAbrirVoz = { if (assistente != null) painelVoz = true }
+                )
                 val a = assistente
-                if (a != null) a.acordar() else pedirMicrofone.launch(Manifest.permission.RECORD_AUDIO)
-            })
+                if (painelVoz && a != null) {
+                    PainelVoz(assistente = a, aoFechar = { painelVoz = false })
+                }
+            }
         }
         if (temMicrofone()) iniciarAssistente()
         else pedirMicrofone.launch(Manifest.permission.RECORD_AUDIO)
@@ -115,7 +141,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun TelaJarvis(estado: EstadoJarvis, legenda: String, aoTocar: () -> Unit) {
+fun TelaJarvis(estado: EstadoJarvis, legenda: String, aoTocar: () -> Unit, aoAbrirVoz: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -133,17 +159,30 @@ fun TelaJarvis(estado: EstadoJarvis, legenda: String, aoTocar: () -> Unit) {
                 .padding(horizontal = 24.dp, vertical = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(
-                "J.A.R.V.I.S.",
-                color = Ciano.copy(alpha = 0.7f),
-                fontSize = 14.sp,
-                letterSpacing = 6.sp
-            )
+            Box(Modifier.fillMaxWidth()) {
+                Text(
+                    "J.A.R.V.I.S.",
+                    color = Ciano.copy(alpha = 0.7f),
+                    fontSize = 14.sp,
+                    letterSpacing = 6.sp,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+                Text(
+                    "Voz",
+                    color = Ciano,
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .border(1.dp, Ciano.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                        .clickable { aoAbrirVoz() }
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                )
+            }
             Spacer(Modifier.weight(1f))
 
-            NucleoHolografico(estado = estado, modifier = Modifier.size(220.dp))
+            NucleoHolografico(estado = estado, modifier = Modifier.size(200.dp))
 
-            Spacer(Modifier.height(32.dp))
+            Spacer(Modifier.height(24.dp))
             Text("Olá, Ricardo", color = Color(0xFFB8C4D9), fontSize = 16.sp)
             Spacer(Modifier.height(8.dp))
             Text(
@@ -158,13 +197,19 @@ fun TelaJarvis(estado: EstadoJarvis, legenda: String, aoTocar: () -> Unit) {
             Text(estado.texto, color = Ciano, fontSize = 14.sp)
             if (legenda.isNotBlank()) {
                 Spacer(Modifier.height(12.dp))
-                Text(
-                    legenda,
-                    color = Color(0xFFB8C4D9),
-                    fontSize = 14.sp,
-                    textAlign = TextAlign.Center,
-                    maxLines = 4
-                )
+                // Texto rolável: respostas longas não ficam cortadas
+                Box(
+                    Modifier
+                        .heightIn(max = 170.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        legenda,
+                        color = Color(0xFFB8C4D9),
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
 
             Spacer(Modifier.weight(1f))
@@ -281,6 +326,116 @@ fun OndaDeVoz(ativa: Boolean) {
                 end = Offset(x, center.y + altura / 2),
                 strokeWidth = 4f, cap = StrokeCap.Round
             )
+        }
+    }
+}
+
+@Composable
+fun PainelVoz(assistente: Assistente, aoFechar: () -> Unit) {
+    val vozes = remember { assistente.vozes() }
+    var selecionada by remember { mutableStateOf(assistente.vozAtual()) }
+    var tom by remember { mutableFloatStateOf(assistente.tom()) }
+    var velocidade by remember { mutableFloatStateOf(assistente.velocidade()) }
+    val coresSlider = SliderDefaults.colors(thumbColor = Ciano, activeTrackColor = Ciano)
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xCC000000))
+            .clickable { aoFechar() }
+    ) {
+        Column(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Color(0xFF0B1428), RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                .pointerInput(Unit) { detectTapGestures { } }
+                .padding(20.dp)
+        ) {
+            Text("Voz do JARVIS", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Toque numa voz para ouvir. A escolha fica salva.",
+                color = Color(0xFFB8C4D9), fontSize = 13.sp
+            )
+            Spacer(Modifier.height(12.dp))
+
+            if (vozes.isEmpty()) {
+                Text("Nenhuma voz em português encontrada.", color = Color(0xFFB8C4D9), fontSize = 14.sp)
+            } else {
+                LazyColumn(Modifier.heightIn(max = 260.dp)) {
+                    items(vozes) { voz ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    selecionada = voz.nome
+                                    assistente.escolherVoz(voz.nome)
+                                }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = voz.nome == selecionada,
+                                onClick = {
+                                    selecionada = voz.nome
+                                    assistente.escolherVoz(voz.nome)
+                                },
+                                colors = RadioButtonDefaults.colors(selectedColor = Ciano)
+                            )
+                            Text(voz.rotulo, color = Color.White, fontSize = 15.sp)
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+            Text("Tom: " + if (tom < 0.95f) "mais grave" else if (tom > 1.05f) "mais agudo" else "normal",
+                color = Color.White, fontSize = 14.sp)
+            Slider(
+                value = tom,
+                onValueChange = { tom = it },
+                onValueChangeFinished = { assistente.ajustar(tom, velocidade) },
+                valueRange = 0.5f..1.5f,
+                colors = coresSlider
+            )
+            Text("Velocidade: " + if (velocidade < 0.9f) "mais devagar" else if (velocidade > 1.1f) "mais rápida" else "normal",
+                color = Color.White, fontSize = 14.sp)
+            Slider(
+                value = velocidade,
+                onValueChange = { velocidade = it },
+                onValueChangeFinished = { assistente.ajustar(tom, velocidade) },
+                valueRange = 0.6f..1.4f,
+                colors = coresSlider
+            )
+
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth()) {
+                Text(
+                    "Ouvir",
+                    color = Fundo,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .background(Ciano, RoundedCornerShape(22.dp))
+                        .clickable { assistente.testarVoz() }
+                        .padding(vertical = 12.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    "Fechar",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .border(1.dp, Color(0x55FFFFFF), RoundedCornerShape(22.dp))
+                        .clickable { aoFechar() }
+                        .padding(vertical = 12.dp)
+                )
+            }
         }
     }
 }
