@@ -7,10 +7,13 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
+// O que a IA devolve: uma resposta falada e/ou uma ação para o celular
+data class RespostaIA(val texto: String, val acao: String?, val dados: JSONObject)
+
 // Conversa com a função "jarvis" no Supabase, que fala com o Claude
 object IA {
 
-    fun perguntar(mensagens: List<Pair<String, String>>, aoTerminar: (Result<String>) -> Unit) {
+    fun perguntar(mensagens: List<Pair<String, String>>, aoTerminar: (Result<RespostaIA>) -> Unit) {
         Thread {
             val resultado = runCatching {
                 if (BuildConfig.JARVIS_URL.isBlank()) error("endereço da IA não configurado")
@@ -36,7 +39,10 @@ object IA {
 
                 val json = try { JSONObject(texto) } catch (e: Exception) { JSONObject() }
                 if (codigo !in 200..299) error(json.optString("erro", "erro $codigo"))
-                json.optString("resposta").ifBlank { error("resposta vazia") }
+                val acao = json.optString("acao").ifBlank { null }
+                val resposta = json.optString("resposta")
+                if (acao == null && resposta.isBlank()) error("resposta vazia")
+                RespostaIA(resposta, acao, json.optJSONObject("dados") ?: JSONObject())
             }
             Handler(Looper.getMainLooper()).post { aoTerminar(resultado) }
         }.start()
