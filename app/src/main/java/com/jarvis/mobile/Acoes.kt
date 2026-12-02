@@ -1,0 +1,261 @@
+package com.jarvis.mobile
+
+import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.AlarmClock
+import android.provider.CalendarContract
+import android.provider.ContactsContract
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import org.json.JSONObject
+import java.text.Normalizer
+import java.text.SimpleDateFormat
+import java.util.Locale
+
+// Resultado de uma ação: o que o JARVIS fala e o que ele faz depois de falar
+data class ResultadoAcao(
+    val fala: String,
+    val executar: (() -> Unit)? = null,
+    val confirmarAntes: Boolean = false
+)
+
+class Acoes(private val context: Context) {
+
+    private data class Contato(val nome: String, val numero: String)
+
+    fun executar(acao: String, d: JSONObject): ResultadoAcao = when (acao) {
+        "ligar" -> ligar(d.optString("contato"))
+        "whatsapp" -> whatsapp(d.optString("contato"), d.optString("mensagem"))
+        "criar_nota" -> criarNota(d.optString("titulo"), d.optString("texto"))
+        "alarme" -> alarme(d.optInt("hora", -1), d.optInt("minuto", 0), d.optString("rotulo"))
+        "timer" -> timer(d.optInt("segundos", 0), d.optString("rotulo"))
+        "lembrete" -> lembrete(d.optString("titulo"), d.optString("inicio"))
+        "abrir_app" -> abrirApp(d.optString("nome"))
+        else -> ResultadoAcao("Ainda não sei fazer isso.")
+    }
+
+    // ---------- Ligar ----------
+
+    private fun ligar(nome: String): ResultadoAcao {
+        if (!temPermissao(Manifest.permission.CALL_PHONE) || !temPermissao(Manifest.permission.READ_CONTACTS)) {
+            pedirPermissoes(Manifest.permission.CALL_PHONE, Manifest.permission.READ_CONTACTS)
+            return ResultadoAcao("Preciso da permissão de contatos e de ligações. Permita e me peça de novo.")
+        }
+        val c = buscarContato(nome) ?: return ResultadoAcao("Não encontrei $nome nos seus contatos.")
+        return ResultadoAcao(
+            fala = "Ligo para ${c.nome}?",
+            confirmarAntes = true,
+            executar = {
+                abrir(Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(c.numero))))
+            }
+        )
+    }
+
+    // ---------- WhatsApp (abre a conversa com a mensagem pronta) ----------
+
+    private fun whatsapp(nome: String, mensagem: String): ResultadoAcao {
+        if (!temPermissao(Manifest.permission.READ_CONTACTS)) {
+            pedirPermissoes(Manifest.permission.READ_CONTACTS)
+            return ResultadoAcao("Preciso da permissão de contatos. Permita e me peça de novo.")
+        }
+        val c = buscarContato(nome) ?: return ResultadoAcao("Não encontrei $nome nos seus contatos.")
+        var numero = c.numero.filter { it.isDigit() }.trimStart('0')
+        if (numero.length <= 11) numero = "55$numero"
+        val uri = Uri.parse("https://wa.me/$numero?text=" + Uri.encode(mensagem))
+        return ResultadoAcao(
+            fala = "Abrindo o WhatsApp de ${c.nome} com a mensagem pronta. É só tocar em enviar.",
+            executar = {
+                val intent = Intent(Intent.ACTION_VIEW, uri)
+                if (instalado("com.whatsapp")) intent.setPackage("com.whatsapp")
+                abrir(intent)
+            }
+        )
+    }
+
+    // ---------- Nota ditada (vai para o Google Keep ou outro app) ----------
+
+    private fun criarNota(titulo: String, texto: String): ResultadoAcao {
+        if (texto.isBlank()) return ResultadoAcao("O que você quer que eu escreva?")
+        return ResultadoAcao(
+            fala = "Pronto, abrindo a nota.",
+            executar = {
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, texto)
+                    if (titulo.isNotBlank()) {
+                        putExtra(Intent.EXTRA_SUBJECT, titulo)
+                        putExtra(Intent.EXTRA_TITLE, titulo)
+                    }
+                }
+                if (instalado("com.google.android.keep")) {
+                    intent.setPackage("com.google.android.keep")
+                    abrir(intent)
+                } else {
+                    abrir(Intent.createChooser(intent, "Salvar nota em"))
+                }
+            }
+        )
+    }
+
+    // ---------- Alarme e timer ----------
+
+    private fun alarme(hora: Int, minuto: Int, rotulo: String): ResultadoAcao {
+        if (hora !in 0..23) return ResultadoAcao("Para que horas é o alarme?")
+        val texto = String.format(Locale("pt", "BR"), "%02d:%02d", hora, minuto)
+        return ResultadoAcao(
+            fala = "Alarme marcado para $texto.",
+            executar = {
+                abrir(Intent(AlarmClock.ACTION_SET_ALARM).apply {
+                    putExtra(AlarmClock.EXTRA_HOUR, hora)
+                    putExtra(AlarmClock.EXTRA_MINUTES, minuto)
+                    if (rotulo.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, rotulo)
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                })
+            }
+        )
+    }
+
+    private fun timer(segundos: Int, rotulo: String): ResultadoAcao {
+        if (segundos <= 0) return ResultadoAcao("De quanto tempo é o timer?")
+        val min = segundos / 60
+        val seg = segundos % 60
+        val texto = when {
+            min > 0 && seg > 0 -> "$min minutos e $seg segundos"
+            min > 0 -> if (min == 1) "1 minuto" else "$min minutos"
+            else -> "$seg segundos"
+        }
+        return ResultadoAcao(
+            fala = "Timer de $texto iniciado.",
+            executar = {
+                abrir(Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                    putExtra(AlarmClock.EXTRA_LENGTH, segundos)
+                    if (rotulo.isNotBlank()) putExtra(AlarmClock.EXTRA_MESSAGE, rotulo)
+                    putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                })
+            }
+        )
+    }
+
+    // ---------- Lembrete (abre a agenda já preenchida) ----------
+
+    private fun lembrete(titulo: String, inicio: String): ResultadoAcao {
+        val quando = try {
+            SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US).parse(inicio)
+        } catch (e: Exception) { null } ?: return ResultadoAcao("Para quando é o lembrete?")
+        val falaData = SimpleDateFormat("EEEE, d 'de' MMMM, 'às' HH:mm", Locale("pt", "BR")).format(quando)
+        return ResultadoAcao(
+            fala = "Abrindo a agenda com o lembrete para $falaData. Confira e salve.",
+            executar = {
+                abrir(Intent(Intent.ACTION_INSERT).apply {
+                    data = CalendarContract.Events.CONTENT_URI
+                    putExtra(CalendarContract.Events.TITLE, titulo.ifBlank { "Lembrete" })
+                    putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, quando.time)
+                    putExtra(CalendarContract.EXTRA_EVENT_END_TIME, quando.time + 30 * 60 * 1000L)
+                })
+            }
+        )
+    }
+
+    // ---------- Abrir app pelo nome ----------
+
+    private fun abrirApp(nome: String): ResultadoAcao {
+        val pm = context.packageManager
+        val alvo = normalizar(nome)
+        val apps = pm.queryIntentActivities(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
+        )
+        var melhor: Pair<String, String>? = null
+        var melhorPontos = 0
+        for (app in apps) {
+            val rotulo = app.loadLabel(pm).toString()
+            val pontos = pontuar(normalizar(rotulo), alvo)
+            if (pontos > melhorPontos) {
+                melhorPontos = pontos
+                melhor = rotulo to app.activityInfo.packageName
+            }
+        }
+        val escolhido = melhor ?: return ResultadoAcao("Não encontrei o app $nome.")
+        val intent = pm.getLaunchIntentForPackage(escolhido.second)
+            ?: return ResultadoAcao("Não consegui abrir o ${escolhido.first}.")
+        return ResultadoAcao(fala = "Abrindo o ${escolhido.first}.", executar = { abrir(intent) })
+    }
+
+    // ---------- Ajudantes ----------
+
+    private fun buscarContato(nome: String): Contato? {
+        val digitos = nome.filter { it.isDigit() }
+        if (digitos.length >= 8) return Contato(nome, digitos)
+        val alvo = normalizar(nome)
+        if (alvo.isBlank()) return null
+        var melhor: Contato? = null
+        var melhorPontos = 0
+        val cursor = try {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER,
+                    ContactsContract.CommonDataKinds.Phone.TYPE
+                ),
+                null, null, null
+            )
+        } catch (e: Exception) { null }
+        cursor?.use {
+            while (it.moveToNext()) {
+                val n = it.getString(0) ?: continue
+                val numero = it.getString(1) ?: continue
+                val celular = it.getInt(2) == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
+                val pontos = pontuar(normalizar(n), alvo) + if (celular) 5 else 0
+                if (pontos > melhorPontos) {
+                    melhorPontos = pontos
+                    melhor = Contato(n, numero)
+                }
+            }
+        }
+        return if (melhorPontos >= 40) melhor else null
+    }
+
+    private fun pontuar(nome: String, alvo: String): Int = when {
+        nome == alvo -> 100
+        nome.startsWith("$alvo ") || nome.startsWith(alvo) -> 80
+        nome.split(" ").any { it == alvo } -> 70
+        nome.contains(alvo) -> 50
+        alvo.contains(nome) && nome.length >= 3 -> 40
+        else -> 0
+    }
+
+    private fun normalizar(s: String): String =
+        Normalizer.normalize(s.lowercase(Locale("pt", "BR")), Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}"), "")
+            .replace(Regex("[^a-z0-9 ]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    private fun instalado(pacote: String): Boolean = try {
+        context.packageManager.getPackageInfo(pacote, 0)
+        true
+    } catch (e: Exception) { false }
+
+    private fun temPermissao(p: String) =
+        ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
+
+    private fun pedirPermissoes(vararg p: String) {
+        (context as? Activity)?.let { ActivityCompat.requestPermissions(it, arrayOf(*p), 77) }
+    }
+
+    private fun abrir(intent: Intent) {
+        try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            android.widget.Toast.makeText(context, "Não encontrei um app para isso.", android.widget.Toast.LENGTH_LONG).show()
+        } catch (e: SecurityException) {
+            android.widget.Toast.makeText(context, "Sem permissão para isso.", android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+}
