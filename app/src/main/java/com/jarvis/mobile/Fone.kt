@@ -7,12 +7,30 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 
 // Liga e desliga o microfone do fone Bluetooth só durante a conversa
 object Fone {
     private var ativo = false
+
+    // Chama o JARVIS assim que ele estiver pronto (espera até 10 segundos)
+    fun chamarQuandoPronto() {
+        val main = Handler(Looper.getMainLooper())
+        var tentativas = 0
+        fun tentar() {
+            val a = Painel.assistente
+            if (a != null && a.pronto()) {
+                a.acordar(viaFone = true)
+            } else if (++tentativas < 40) {
+                main.postDelayed({ tentar() }, 250L)
+            }
+        }
+        tentar()
+    }
 
     fun ligarMicrofone(context: Context): Boolean {
         val am = context.getSystemService(AudioManager::class.java) ?: return false
@@ -70,12 +88,11 @@ class VozFoneActivity : Activity() {
             @Suppress("DEPRECATION")
             window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED)
         }
-        val a = Painel.assistente
-        if (a == null) {
+        Toast.makeText(applicationContext, "JARVIS: ouvindo pelo fone", Toast.LENGTH_SHORT).show()
+        if (Painel.assistente == null) {
             ContextCompat.startForegroundService(this, Intent(this, JarvisServico::class.java))
-        } else {
-            a.acordar(viaFone = true)
         }
+        Fone.chamarQuandoPronto()
         finish()
     }
 }
