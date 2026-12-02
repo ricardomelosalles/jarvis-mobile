@@ -50,6 +50,10 @@ class Assistente(
     private var acaoConfirmar: (() -> Unit)? = null
     private var esperandoConfirmacao = false
 
+    // Velocidade (Etapa 5)
+    private var usarOffline = true
+    private var inicioPedido = 0L
+
     // Conversa recente (para a IA lembrar do contexto)
     private val historico = mutableListOf<Pair<String, String>>()
 
@@ -163,6 +167,14 @@ class Assistente(
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() { aoMudarEstado(EstadoJarvis.INTERPRETANDO) }
             override fun onError(error: Int) {
+                // Sem o pacote offline de português: tenta de novo pela internet
+                if (usarOffline && (error == 12 || error == 13)) {
+                    usarOffline = false
+                    reconhecedor?.destroy()
+                    reconhecedor = null
+                    ouvirComando()
+                    return
+                }
                 if (esperandoConfirmacao) {
                     esperandoConfirmacao = false
                     acaoConfirmar = null
@@ -178,6 +190,7 @@ class Assistente(
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull().orEmpty()
                 ultimaFala = fala
+                inicioPedido = System.currentTimeMillis()
                 tratarFala(fala)
             }
             override fun onPartialResults(partialResults: Bundle?) {}
@@ -186,6 +199,9 @@ class Assistente(
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR")
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, usarOffline)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
         }
         r.startListening(intent)
     }
@@ -227,6 +243,12 @@ class Assistente(
             responder(local)
             return
         }
+        // Ações comuns entendidas no próprio celular, sem esperar a IA
+        val rapida = acaoLocal(fala)
+        if (rapida != null) {
+            executarAcao(fala, rapida.first, rapida.second)
+            return
+        }
         aoMudarEstado(EstadoJarvis.INTERPRETANDO)
         aoMostrar("Você: $fala\nPensando...")
         val pedido = historico.toList() + ("user" to fala)
@@ -236,18 +258,7 @@ class Assistente(
                 .onSuccess { r ->
                     val acao = r.acao
                     if (acao != null) {
-                        val res = acoes.executar(acao, r.dados)
-                        guardar(fala, res.fala)
-                        aoMudarEstado(EstadoJarvis.EXECUTANDO)
-                        if (res.confirmarAntes && res.executar != null) {
-                            acaoConfirmar = res.executar
-                            esperandoConfirmacao = true
-                            aoMostrar("Você: $fala\nJARVIS: ${res.fala}")
-                            falar(res.fala, ID_CONFIRMA)
-                        } else {
-                            acaoDepois = res.executar
-                            responder(res.fala)
-                        }
+                        executarAcao(fala, acao, r.dados)
                     } else {
                         guardar(fala, r.texto)
                         responder(r.texto)
@@ -257,6 +268,77 @@ class Assistente(
                     responder("Não consegui falar com a inteligência artificial: ${erro.message}")
                 }
         }
+    }
+
+    private fun executarAcao(fala: String, acao: String, dados: JSONObject) {
+        val res = acoes.executar(acao, dados)
+        guardar(fala, res.fala)
+        aoMudarEstado(EstadoJarvis.EXECUTANDO)
+        if (res.confirmarAntes && res.executar != null) {
+            acaoConfirmar = res.executar
+            esperandoConfirmacao = true
+            aoMostrar("Você: $fala\nJARVIS: ${res.fala}" + tempo())
+            inicioPedido = 0L
+            falar(res.fala, ID_CONFIRMA)
+        } else {
+            acaoDepois = res.executar
+            responder(res.fala)
+        }
+    }
+
+    // Tempo entre terminar de falar e a resposta ficar pronta
+    private fun tempo(): String {
+        if (inicioPedido == 0L) return ""
+        val s = (System.currentTimeMillis() - inicioPedido) / 1000.0
+        return String.format(ptBR, "\n⏱ %.1f s", s)
+    }
+
+    // Entende "abre o X", "liga para X", "timer de X" e "alarme às X" sem a IA
+    private fun acaoLocal(fala: String): Pair<String, JSONObject>? {
+        val f = fala.lowercase(ptBR).trim().trimEnd('.', '!', '?')
+
+        Regex("^(?:abre|abra|abrir|abri)\\s+(?:(?:o|a|os|as)\\s+)?(?:(?:app|aplicativo)\\s+)?(?:do\\s+|da\\s+)?(.+)$")
+            .find(f)?.takeIf { it.groupValues[1].split(" ").size <= 3 }
+            ?.let { return "abrir_app" to JSONObject().put("nome", it.groupValues[1]) }
+
+        Regex("^(?:liga|ligue|ligar|telefona|telefone)\\s+(?:para|pra|pro)\\s+(?:(?:o|a)\\s+)?(.+)$")
+            .find(f)?.takeIf { it.groupValues[1].split(" ").size <= 4 }
+            ?.let { return "ligar" to JSONObject().put("contato", it.groupValues[1]) }
+
+        if (Regex("\\b(timer|temporizador)\\b").containsMatchIn(f)) {
+            val t = numerosPorExtenso(f)
+            var seg = 0
+            Regex("(\\d+)\\s*hora").find(t)?.let { seg += it.groupValues[1].toInt() * 3600 }
+            Regex("(\\d+)\\s*min").find(t)?.let { seg += it.groupValues[1].toInt() * 60 }
+            Regex("(\\d+)\\s*seg").find(t)?.let { seg += it.groupValues[1].toInt() }
+            if ("meia hora" in t) seg += 1800
+            if (seg > 0) return "timer" to JSONObject().put("segundos", seg)
+        }
+
+        if (Regex("\\b(alarme|despertador|me acorda|me acorde)\\b").containsMatchIn(f)) {
+            val t = numerosPorExtenso(f)
+            // "daqui a 10 minutos" e outros casos complicados ficam com a IA
+            if ("daqui" in t || "minuto" in t || "amanhã" in t) return null
+            val m = Regex("(\\d{1,2})(?:\\s*(?::|h|horas?)\\s*(\\d{2})?)?").find(t) ?: return null
+            var hora = m.groupValues[1].toInt()
+            var minuto = m.groupValues[2].toIntOrNull() ?: 0
+            if ("e meia" in t) minuto = 30
+            if (hora < 12 && ("da tarde" in t || "da noite" in t)) hora += 12
+            if (hora in 0..23 && minuto in 0..59) {
+                return "alarme" to JSONObject().put("hora", hora).put("minuto", minuto)
+            }
+        }
+        return null
+    }
+
+    private fun numerosPorExtenso(t: String): String {
+        val mapa = mapOf(
+            "um" to "1", "uma" to "1", "dois" to "2", "duas" to "2", "três" to "3", "tres" to "3",
+            "quatro" to "4", "cinco" to "5", "seis" to "6", "sete" to "7", "oito" to "8",
+            "nove" to "9", "dez" to "10", "onze" to "11", "doze" to "12", "quinze" to "15",
+            "vinte" to "20", "trinta" to "30", "quarenta" to "40", "cinquenta" to "50"
+        )
+        return t.split(" ").joinToString(" ") { mapa[it] ?: it }
     }
 
     private fun guardar(fala: String, resposta: String) {
@@ -302,7 +384,8 @@ class Assistente(
     }
 
     private fun responder(texto: String) {
-        aoMostrar(if (ultimaFala.isBlank()) "JARVIS: $texto" else "Você: $ultimaFala\nJARVIS: $texto")
+        aoMostrar((if (ultimaFala.isBlank()) "JARVIS: $texto" else "Você: $ultimaFala\nJARVIS: $texto") + tempo())
+        inicioPedido = 0L
         aoMudarEstado(EstadoJarvis.RESPONDENDO)
         falar(texto, ID_RESPOSTA)
     }
@@ -331,7 +414,7 @@ class Assistente(
         if (pausado) return
         if (id.startsWith(ID_CHAMADA) || id.startsWith(ID_CONFIRMA)) {
             // pequena pausa para o microfone ser liberado
-            main.postDelayed({ ouvirComando() }, 400L)
+            main.postDelayed({ ouvirComando() }, 150L)
         } else {
             ocupado = false
             ultimaFala = ""
