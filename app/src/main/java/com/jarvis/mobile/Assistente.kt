@@ -18,6 +18,7 @@ import org.vosk.Model
 import org.vosk.Recognizer
 import org.vosk.android.SpeechService
 import org.vosk.android.StorageService
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -52,6 +53,7 @@ class Assistente(
     private var acaoDepois: (() -> Unit)? = null
     private var acaoConfirmar: (() -> Unit)? = null
     private var esperandoConfirmacao = false
+    private var gravarDepois: ((File, Int) -> ResultadoAcao)? = null
 
     // Velocidade (Etapa 5)
     private var usarOffline = true
@@ -150,6 +152,8 @@ class Assistente(
         acaoDepois = null
         acaoConfirmar = null
         esperandoConfirmacao = false
+        gravarDepois = null
+        Gravador.cancelar()
         soltarFone()
         soltarFoco()
         pararVigia()
@@ -352,8 +356,18 @@ class Assistente(
     private fun executarAcao(fala: String, acao: String, dados: JSONObject) {
         val res = acoes.executar(acao, dados)
         guardar(fala, res.fala)
+        apresentar(fala, res)
+    }
+
+    private fun apresentar(fala: String, res: ResultadoAcao) {
         aoMudarEstado(EstadoJarvis.EXECUTANDO)
-        if (res.confirmarAntes && res.executar != null) {
+        if (res.gravar != null) {
+            // Áudio: fala as instruções e depois começa a gravar
+            gravarDepois = res.gravar
+            aoMostrar("Você: $fala\nJARVIS: ${res.fala}")
+            inicioPedido = 0L
+            falar(res.fala, ID_GRAVA)
+        } else if (res.confirmarAntes && res.executar != null) {
             acaoConfirmar = res.executar
             esperandoConfirmacao = true
             aoMostrar("Você: $fala\nJARVIS: ${res.fala}" + tempo())
@@ -491,7 +505,9 @@ class Assistente(
 
     private fun depoisDeFalar(id: String) {
         if (pausado) return
-        if (id.startsWith(ID_CHAMADA) || id.startsWith(ID_CONFIRMA)) {
+        if (id.startsWith(ID_GRAVA)) {
+            main.postDelayed({ gravar() }, if (viaFone) 600L else 150L)
+        } else if (id.startsWith(ID_CHAMADA) || id.startsWith(ID_CONFIRMA)) {
             // pequena pausa para o microfone ser liberado
             main.postDelayed({ ouvirComando() }, 150L)
         } else if (viaFone) {
@@ -499,6 +515,23 @@ class Assistente(
             main.postDelayed({ terminarConversa() }, 1500L)
         } else {
             terminarConversa()
+        }
+    }
+
+    // Grava o áudio do WhatsApp; para sozinho quando o Ricardo fica em silêncio
+    private fun gravar() {
+        val depois = gravarDepois
+        gravarDepois = null
+        if (depois == null || pausado) {
+            terminarConversa()
+            return
+        }
+        aoMudarEstado(EstadoJarvis.OUVINDO)
+        aoMostrar("Gravando o áudio... fique em silêncio para terminar.")
+        Gravador.iniciar(context, viaFone) { arquivo, segundos ->
+            if (pausado) return@iniciar
+            if (arquivo == null) responder("Não consegui gravar ou não ouvi nada. Cancelei o áudio.")
+            else apresentar("(áudio gravado)", depois(arquivo, segundos))
         }
     }
 
@@ -592,5 +625,6 @@ class Assistente(
         private const val ID_RESPOSTA = "resposta"
         private const val ID_TESTE = "teste"
         private const val ID_CONFIRMA = "confirma"
+        private const val ID_GRAVA = "grava"
     }
 }
