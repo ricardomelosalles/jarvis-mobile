@@ -19,11 +19,20 @@ object Gravador {
     private var inicio = 0L
     private var ultimaVoz = 0L
     private var falou = false
+    private var piso = -1.0                  // ruído de fundo, medido durante a gravação
 
-    private const val LIMIAR = 1800          // volume que conta como voz
-    private const val SILENCIO_FIM = 2500L   // silêncio depois de falar que encerra a gravação
-    private const val ESPERA_MAX = 7000L     // se não falar nada nesse tempo, cancela
-    private const val DURACAO_MAX = 120000L  // no máximo 2 minutos
+    private const val SILENCIO_FIM = 2000L   // silêncio depois de falar que encerra a gravação
+    private const val ESPERA_MAX = 8000L     // se não falar nada nesse tempo, cancela
+    private const val DURACAO_MAX = 60000L   // no máximo 1 minuto
+
+    fun gravando() = gravador != null
+
+    // Termina na hora (toque na tela ou no botão do fone). Devolve true se estava gravando.
+    fun finalizar(): Boolean {
+        if (gravador == null) return false
+        main.post { parar(falou) }
+        return true
+    }
 
     fun iniciar(context: Context, viaFone: Boolean, aoTerminar: (File?, Int) -> Unit) {
         cancelar()
@@ -65,6 +74,7 @@ object Gravador {
         inicio = SystemClock.elapsedRealtime()
         ultimaVoz = inicio
         falou = false
+        piso = -1.0
         main.postDelayed(vigiar, 300L)
     }
 
@@ -72,8 +82,13 @@ object Gravador {
         override fun run() {
             val r = gravador ?: return
             val agora = SystemClock.elapsedRealtime()
-            val volume = try { r.maxAmplitude } catch (e: Exception) { 0 }
-            if (volume > LIMIAR) {
+            val volume = (try { r.maxAmplitude } catch (e: Exception) { 0 }).toDouble()
+            // O ruído de fundo se ajusta sozinho: desce rápido e sobe devagar
+            if (volume > 0) {
+                piso = if (piso < 0 || volume < piso) volume else piso + (volume - piso) * 0.03
+            }
+            val limiar = maxOf(piso * 2.5, 1200.0)
+            if (volume > limiar) {
                 falou = true
                 ultimaVoz = agora
             }
