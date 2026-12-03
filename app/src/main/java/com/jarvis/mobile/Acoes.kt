@@ -11,7 +11,9 @@ import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import org.json.JSONObject
+import java.io.File
 import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -20,7 +22,9 @@ import java.util.Locale
 data class ResultadoAcao(
     val fala: String,
     val executar: (() -> Unit)? = null,
-    val confirmarAntes: Boolean = false
+    val confirmarAntes: Boolean = false,
+    // Para áudio: o JARVIS grava depois de falar e devolve o arquivo aqui
+    val gravar: ((File, Int) -> ResultadoAcao)? = null
 )
 
 class Acoes(private val context: Context) {
@@ -43,6 +47,7 @@ class Acoes(private val context: Context) {
     private fun escolher(acao: String, d: JSONObject): ResultadoAcao = when (acao) {
         "ligar" -> ligar(d.optString("contato"))
         "whatsapp" -> whatsapp(d.optString("contato"), d.optString("mensagem"))
+        "audio_whatsapp" -> audioWhatsapp(d.optString("contato"))
         "criar_nota" -> criarNota(d.optString("titulo"), d.optString("texto"))
         "alarme" -> alarme(d.optInt("hora", -1), d.optInt("minuto", 0), d.optString("rotulo"))
         "timer" -> timer(d.optInt("segundos", 0), d.optString("rotulo"))
@@ -96,6 +101,46 @@ class Acoes(private val context: Context) {
                 abrir(intent)
             }
         )
+    }
+
+    // ---------- Áudio no WhatsApp (grava, confirma e envia) ----------
+
+    private fun audioWhatsapp(nome: String): ResultadoAcao {
+        if (!temPermissao(Manifest.permission.READ_CONTACTS)) {
+            return ResultadoAcao("Preciso da permissão de contatos. Abra o JARVIS, permita e me peça de novo.")
+        }
+        val c = buscarContato(nome, whatsapp = true)
+            ?: return ResultadoAcao("Não encontrei $nome nos seus contatos. Tente falar o nome como está salvo na agenda.")
+        val numero = numeroWhatsapp(c.numero)
+        return ResultadoAcao(
+            fala = "Pode falar o áudio para ${c.nome} depois do bip. Quando terminar, fique em silêncio.",
+            gravar = { arquivo, segundos ->
+                ResultadoAcao(
+                    fala = "Gravei " + (if (segundos == 1) "1 segundo" else "$segundos segundos") + ". Mando o áudio para ${c.nome}?",
+                    confirmarAntes = true,
+                    executar = { enviarAudio(numero, arquivo) }
+                )
+            }
+        )
+    }
+
+    private fun enviarAudio(numero: String, arquivo: File) {
+        val uri = try {
+            FileProvider.getUriForFile(context, context.packageName + ".arquivos", arquivo)
+        } catch (e: Exception) {
+            android.widget.Toast.makeText(context, "Não consegui preparar o áudio.", android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = if (arquivo.name.endsWith(".ogg")) "audio/ogg" else "audio/mp4"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra("jid", "$numero@s.whatsapp.net")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            setPackage("com.whatsapp")
+        }
+        if (EnvioAutomatico.ativo(context)) EnvioAutomatico.armar(30)
+        else android.widget.Toast.makeText(context, "Toque em Enviar. Ligue o envio automático do JARVIS para ele enviar sozinho.", android.widget.Toast.LENGTH_LONG).show()
+        abrir(intent)
     }
 
     // ---------- Nota ditada (vai para o Google Keep ou outro app) ----------
