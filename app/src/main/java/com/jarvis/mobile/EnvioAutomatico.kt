@@ -42,7 +42,9 @@ class EnvioAutomatico : AccessibilityService() {
         val raiz = rootInActiveWindow ?: return
         val botao = botaoEnviar(raiz) ?: return
         if (clicar(botao)) {
-            desarmar()
+            // Se foi o "OK" do compartilhamento, fica atento só mais uns segundos, caso venha um "Enviar"
+            val foiOk = botao.text?.toString()?.trim().equals("OK", true) || botao.viewIdResourceName == "android:id/button1"
+            if (foiOk) armar(8) else desarmar()
             android.widget.Toast.makeText(this, "JARVIS: enviado", android.widget.Toast.LENGTH_SHORT).show()
         }
     }
@@ -50,6 +52,16 @@ class EnvioAutomatico : AccessibilityService() {
     override fun onInterrupt() {}
 
     private fun botaoEnviar(raiz: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        // No áudio, o WhatsApp pergunta: Deseja compartilhar com "Fulano"? (Cancelar / OK)
+        val pergunta = listOf("compartilhar com", "share with").any {
+            raiz.findAccessibilityNodeInfosByText(it).any { n -> n.isVisibleToUser }
+        }
+        if (pergunta) {
+            raiz.findAccessibilityNodeInfosByViewId("android:id/button1").firstOrNull { it.isVisibleToUser }?.let { return it }
+            raiz.findAccessibilityNodeInfosByText("OK").firstOrNull {
+                it.isVisibleToUser && it.text?.toString()?.trim().equals("OK", true)
+            }?.let { return it }
+        }
         for (id in listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send")) {
             raiz.findAccessibilityNodeInfosByViewId(id).firstOrNull { it.isVisibleToUser }?.let { return it }
         }
