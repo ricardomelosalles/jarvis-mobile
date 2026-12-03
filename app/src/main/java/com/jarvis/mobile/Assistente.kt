@@ -4,6 +4,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -57,6 +59,7 @@ class Assistente(
 
     // Fone Bluetooth (Etapa 5b): microfone do fone só durante a conversa
     private var viaFone = false
+    private var foco: AudioFocusRequest? = null
 
     // Conversa recente (para a IA lembrar do contexto)
     private val historico = mutableListOf<Pair<String, String>>()
@@ -98,6 +101,7 @@ class Assistente(
         if (ocupado) return
         ocupado = true
         pararVigia()
+        pegarFoco()
         aoMudarEstado(EstadoJarvis.RESPONDENDO)
         if (!viaFone) {
             falar("Sim?", ID_CHAMADA)
@@ -108,6 +112,27 @@ class Assistente(
         audioNoFone(this.viaFone)
         // espera o fone entrar no "modo de voz" antes de falar
         main.postDelayed({ falar("Sim?", ID_CHAMADA) }, if (this.viaFone) 1000L else 0L)
+    }
+
+    // Pausa a música durante toda a conversa e devolve no final
+    private fun pegarFoco() {
+        if (foco != null) return
+        val am = context.getSystemService(AudioManager::class.java) ?: return
+        val pedido = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+            )
+            .setOnAudioFocusChangeListener { }
+            .build()
+        am.requestAudioFocus(pedido)
+        foco = pedido
+    }
+
+    private fun soltarFoco() {
+        val f = foco ?: return
+        foco = null
+        context.getSystemService(AudioManager::class.java)?.abandonAudioFocusRequest(f)
     }
 
     // No modo de voz do fone, a fala precisa sair pelo canal de chamada (senão fica muda)
@@ -126,6 +151,7 @@ class Assistente(
         acaoConfirmar = null
         esperandoConfirmacao = false
         soltarFone()
+        soltarFoco()
         pararVigia()
         reconhecedor?.cancel()
         tts?.stop()
@@ -226,6 +252,7 @@ class Assistente(
                 reconhecedor = null
                 ocupado = false
                 soltarFone()
+                soltarFoco()
                 ouvirPalavra()
             }
             override fun onResults(results: Bundle?) {
@@ -467,15 +494,24 @@ class Assistente(
         if (id.startsWith(ID_CHAMADA) || id.startsWith(ID_CONFIRMA)) {
             // pequena pausa para o microfone ser liberado
             main.postDelayed({ ouvirComando() }, 150L)
+        } else if (viaFone) {
+            // No fone, o fim da fala ainda está a caminho: espera antes de desligar o microfone do fone
+            main.postDelayed({ terminarConversa() }, 1500L)
         } else {
-            ocupado = false
-            ultimaFala = ""
-            soltarFone()
-            val acao = acaoDepois
-            acaoDepois = null
-            if (acao != null) acao()
-            ouvirPalavra()
+            terminarConversa()
         }
+    }
+
+    private fun terminarConversa() {
+        if (pausado) return
+        ocupado = false
+        ultimaFala = ""
+        soltarFone()
+        soltarFoco()
+        val acao = acaoDepois
+        acaoDepois = null
+        if (acao != null) acao()
+        ouvirPalavra()
     }
 
     private fun soltarFone() {
@@ -517,6 +553,7 @@ class Assistente(
         if (ocupado || pausado || !ttsPronto) return
         ocupado = true
         pararVigia()
+        pegarFoco()
         aoMudarEstado(EstadoJarvis.RESPONDENDO)
         falar("Olá, Ricardo. Esta é a minha voz.", ID_TESTE)
     }
