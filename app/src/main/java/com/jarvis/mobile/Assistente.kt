@@ -201,22 +201,29 @@ class Assistente(
         override fun onTimeout() {}
     }
 
-    // Aceita o "Jarvis" só com confiança alta; mais exigente quando outro app está tocando som
+    // Aceita o "Jarvis" falado com pausa antes e depois (não no meio de uma fala corrida, como no TikTok)
+    // e com confiança alta; mais exigente quando outro app está tocando som
     private fun verificar(json: String?) {
         if (json == null) return
         val obj = try { JSONObject(json) } catch (e: Exception) { return }
-        // "Jarvis" tem que vir sozinho (seguido de pausa), não no meio de uma fala corrida
-        val falado = obj.optString("text").split(" ").filter { it.isNotBlank() }
-        if (falado.isEmpty() || falado.size > 2) return
         val palavras = obj.optJSONArray("result") ?: return
         val audio = context.getSystemService(android.media.AudioManager::class.java)
         val minimo = if (audio?.isMusicActive == true) 0.98 else 0.93
         for (i in 0 until palavras.length()) {
             val p = palavras.optJSONObject(i) ?: continue
-            if (p.optString("word") == "jarvis" && p.optDouble("conf", 0.0) >= minimo) {
+            if (p.optString("word") != "jarvis") continue
+            val conf = p.optDouble("conf", 0.0)
+            val antes = palavras.optJSONObject(i - 1)
+            val depois = palavras.optJSONObject(i + 1)
+            val pausaAntes = antes == null || p.optDouble("start") - antes.optDouble("end") >= 0.3
+            val pausaDepois = depois == null || depois.optDouble("start") - p.optDouble("end") >= 0.3
+            if (conf >= minimo && pausaAntes && pausaDepois) {
                 main.post { acordar() }
                 return
             }
+            // Mostra por que ignorou, para ajustar se ele estiver recusando o seu "Jarvis"
+            val motivo = if (conf < minimo) String.format(ptBR, "confiança %.2f", conf) else "sem pausa"
+            main.post { if (!ocupado) aoMostrar("Ouvi \"Jarvis\", mas ignorei ($motivo).") }
         }
     }
 
