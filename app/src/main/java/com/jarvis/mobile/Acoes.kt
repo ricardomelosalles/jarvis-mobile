@@ -88,6 +88,9 @@ class Acoes(private val context: Context) {
             fala = "Mando no WhatsApp para ${c.nome}: $mensagem?",
             confirmarAntes = true,
             executar = {
+                // Com o serviço ligado, o JARVIS toca em "Enviar" sozinho
+                if (EnvioAutomatico.ativo(context)) EnvioAutomatico.armar(30)
+                else android.widget.Toast.makeText(context, "Toque em Enviar. Ligue o envio automático do JARVIS para ele enviar sozinho.", android.widget.Toast.LENGTH_LONG).show()
                 val intent = Intent(Intent.ACTION_VIEW, uri)
                 if (instalado("com.whatsapp")) intent.setPackage("com.whatsapp")
                 abrir(intent)
