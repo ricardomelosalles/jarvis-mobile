@@ -29,7 +29,10 @@ object IA {
                 mensagens.forEach { (papel, texto) ->
                     lista.put(JSONObject().put("role", papel).put("content", texto))
                 }
-                val corpo = JSONObject().put("mensagens", lista).toString()
+                val corpo = JSONObject()
+                    .put("mensagens", lista)
+                    .put("memoria", JSONArray(Memoria.lista()))
+                    .toString()
                 con.outputStream.use { it.write(corpo.toByteArray(Charsets.UTF_8)) }
 
                 val codigo = con.responseCode
