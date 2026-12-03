@@ -100,7 +100,7 @@ class Assistente(
             aoMostrar("O JARVIS está pausado. Toque na barra para retomar.")
             return
         }
-        if (ocupado) return
+        if (Gravador.finalizar() || ocupado) return
         ocupado = true
         pararVigia()
         pegarFoco()
