@@ -27,6 +27,10 @@ class Acoes(private val context: Context) {
 
     private data class Contato(val nome: String, val numero: String)
 
+    init {
+        Memoria.iniciar(context)
+    }
+
     fun executar(acao: String, d: JSONObject): ResultadoAcao {
         val r = escolher(acao, d)
         val sensivel = acao !in listOf("alarme", "timer")
@@ -43,7 +47,13 @@ class Acoes(private val context: Context) {
         "alarme" -> alarme(d.optInt("hora", -1), d.optInt("minuto", 0), d.optString("rotulo"))
         "timer" -> timer(d.optInt("segundos", 0), d.optString("rotulo"))
         "lembrete" -> lembrete(d.optString("titulo"), d.optString("inicio"))
-        "abrir_app" -> abrirApp(d.optString("nome"))
+        "abrir_app" -> if (normalizar(d.optString("nome")).contains("cronometro")) {
+            ResultadoAcao(Cronometro.comando("iniciar"))
+        } else abrirApp(d.optString("nome"))
+        "cronometro" -> ResultadoAcao(Cronometro.comando(d.optString("operacao", "consultar")))
+        "lembrar" -> ResultadoAcao(Memoria.lembrar(d.optString("fato")))
+        "esquecer" -> ResultadoAcao(Memoria.esquecer(d.optString("assunto")))
+        "listar_memoria" -> ResultadoAcao(Memoria.listar())
         else -> ResultadoAcao("Ainda não sei fazer isso.")
     }
 
