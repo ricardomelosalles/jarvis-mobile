@@ -43,7 +43,7 @@ class EnvioAutomatico : AccessibilityService() {
         val botao = botaoEnviar(raiz) ?: return
         if (clicar(botao)) {
             desarmar()
-            android.widget.Toast.makeText(this, "JARVIS: mensagem enviada", android.widget.Toast.LENGTH_SHORT).show()
+            android.widget.Toast.makeText(this, "JARVIS: enviado", android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -54,9 +54,11 @@ class EnvioAutomatico : AccessibilityService() {
             raiz.findAccessibilityNodeInfosByViewId(id).firstOrNull { it.isVisibleToUser }?.let { return it }
         }
         // Se o WhatsApp mudar o nome interno do botão, procura pela descrição "Enviar"
+        // (no áudio, o WhatsApp pode perguntar "Enviar para Fulano?" com um botão "Enviar")
         for (t in listOf("Enviar", "Send")) {
             raiz.findAccessibilityNodeInfosByText(t).firstOrNull {
-                it.isVisibleToUser && it.contentDescription?.toString().equals(t, true)
+                it.isVisibleToUser && (it.contentDescription?.toString().equals(t, true) ||
+                    it.text?.toString()?.trim().equals(t, true))
             }?.let { return it }
         }
         return null
