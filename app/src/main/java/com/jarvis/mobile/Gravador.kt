@@ -39,28 +39,24 @@ object Gravador {
         this.aoTerminar = aoTerminar
         val pasta = File(context.cacheDir, "audios").apply { mkdirs() }
         pasta.listFiles()?.forEach { it.delete() }
-        val opus = Build.VERSION.SDK_INT >= 29
-        val f = File(pasta, "jarvis_" + System.currentTimeMillis() + if (opus) ".ogg" else ".m4a")
+        // M4A (AAC): toca em qualquer celular, Android ou iPhone
+        val f = File(pasta, "jarvis_" + System.currentTimeMillis() + ".m4a")
         arquivo = f
         bip(viaFone)
         // começa a gravar logo depois do bip, para o bip não entrar no áudio
-        main.postDelayed({ comecar(context, viaFone, f, opus) }, 400L)
+        main.postDelayed({ comecar(context, viaFone, f) }, 400L)
     }
 
-    private fun comecar(context: Context, viaFone: Boolean, f: File, opus: Boolean) {
+    private fun comecar(context: Context, viaFone: Boolean, f: File) {
         if (aoTerminar == null) return
         try {
             val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
             r.setAudioSource(if (viaFone) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.MIC)
-            if (opus) {
-                r.setOutputFormat(MediaRecorder.OutputFormat.OGG)
-                r.setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
-            } else {
-                r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            }
-            r.setAudioSamplingRate(16000)
-            r.setAudioEncodingBitRate(32000)
+            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            r.setAudioChannels(1)
+            r.setAudioSamplingRate(44100)
+            r.setAudioEncodingBitRate(64000)
             r.setOutputFile(f.absolutePath)
             r.prepare()
             r.start()
