@@ -69,12 +69,14 @@ class Acoes(private val context: Context) {
         if (!temPermissao(Manifest.permission.READ_CONTACTS)) {
             return ResultadoAcao("Preciso da permissão de contatos. Abra o JARVIS, permita e me peça de novo.")
         }
-        val c = buscarContato(nome) ?: return ResultadoAcao("Não encontrei $nome nos seus contatos.")
-        var numero = c.numero.filter { it.isDigit() }.trimStart('0')
-        if (numero.length <= 11) numero = "55$numero"
+        val c = buscarContato(nome, whatsapp = true)
+            ?: return ResultadoAcao("Não encontrei $nome nos seus contatos. Tente falar o nome como está salvo na agenda.")
+        val numero = numeroWhatsapp(c.numero)
         val uri = Uri.parse("https://wa.me/$numero?text=" + Uri.encode(mensagem))
         return ResultadoAcao(
-            fala = "Abrindo o WhatsApp de ${c.nome} com a mensagem pronta. É só tocar em enviar.",
+            // Confirma o nome completo antes, para não mandar para a pessoa errada
+            fala = "Mando no WhatsApp para ${c.nome}: $mensagem?",
+            confirmarAntes = true,
             executar = {
                 val intent = Intent(Intent.ACTION_VIEW, uri)
                 if (instalado("com.whatsapp")) intent.setPackage("com.whatsapp")
@@ -193,13 +195,35 @@ class Acoes(private val context: Context) {
 
     // ---------- Ajudantes ----------
 
-    private fun buscarContato(nome: String): Contato? {
+    // Procura o contato aceitando pequenas diferenças de grafia e de pronúncia
+    private fun buscarContato(nome: String, whatsapp: Boolean = false): Contato? {
         val digitos = nome.filter { it.isDigit() }
         if (digitos.length >= 8) return Contato(nome, digitos)
         val alvo = normalizar(nome)
         if (alvo.isBlank()) return null
+        // No WhatsApp, procura primeiro entre quem tem WhatsApp; se não achar, na agenda toda
+        if (whatsapp) melhorContato(contatosWhatsapp(), alvo)?.let { return it }
+        return melhorContato(contatosTelefone(), alvo)
+    }
+
+    private fun melhorContato(lista: List<Contato>, alvo: String): Contato? {
         var melhor: Contato? = null
-        var melhorPontos = 0
+        var melhorPontos = 0.0
+        for (c in lista) {
+            val p = similaridade(c.nome, alvo)
+            if (p > melhorPontos) {
+                melhorPontos = p
+                melhor = c
+            }
+        }
+        return if (melhorPontos >= 0.72) melhor else null
+    }
+
+    // Contatos da agenda com telefone (prefere o celular quando há mais de um número)
+    private fun contatosTelefone(): List<Contato> {
+        val porNome = LinkedHashMap<String, Contato>()
+        val celulares = HashSet<String>()
+        val ddds = HashMap<String, Int>()
         val cursor = try {
             context.contentResolver.query(
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
@@ -216,23 +240,112 @@ class Acoes(private val context: Context) {
                 val n = it.getString(0) ?: continue
                 val numero = it.getString(1) ?: continue
                 val celular = it.getInt(2) == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
-                val pontos = pontuar(normalizar(n), alvo) + if (celular) 5 else 0
-                if (pontos > melhorPontos) {
-                    melhorPontos = pontos
-                    melhor = Contato(n, numero)
+                semPais(numero)?.takeIf { d -> d.length >= 10 }?.let { d -> ddds[d.take(2)] = (ddds[d.take(2)] ?: 0) + 1 }
+                if (!porNome.containsKey(n) || (celular && n !in celulares)) {
+                    porNome[n] = Contato(n, numero)
+                    if (celular) celulares.add(n)
                 }
             }
         }
-        return if (melhorPontos >= 40) melhor else null
+        dddPadrao = ddds.maxByOrNull { it.value }?.key ?: "84"
+        return porNome.values.toList()
     }
+
+    // Contatos que têm WhatsApp (o próprio WhatsApp registra na agenda, com o número completo)
+    private fun contatosWhatsapp(): List<Contato> {
+        val lista = mutableListOf<Contato>()
+        val cursor = try {
+            context.contentResolver.query(
+                ContactsContract.Data.CONTENT_URI,
+                arrayOf(ContactsContract.Data.DISPLAY_NAME, ContactsContract.Data.DATA1),
+                ContactsContract.Data.MIMETYPE + " = ?",
+                arrayOf("vnd.android.cursor.item/vnd.com.whatsapp.profile"),
+                null
+            )
+        } catch (e: Exception) { null }
+        cursor?.use {
+            while (it.moveToNext()) {
+                val n = it.getString(0) ?: continue
+                val jid = it.getString(1) ?: continue
+                val numero = jid.substringBefore("@").filter { c -> c.isDigit() }
+                if (numero.length >= 10 && lista.none { c -> c.nome == n }) lista.add(Contato(n, numero))
+            }
+        }
+        return lista
+    }
+
+    private var dddPadrao = "84"
 
     private fun pontuar(nome: String, alvo: String): Int = when {
         nome == alvo -> 100
-        nome.startsWith("$alvo ") || nome.startsWith(alvo) -> 80
+        nome.startsWith(alvo) -> 80
         nome.split(" ").any { it == alvo } -> 70
         nome.contains(alvo) -> 50
         alvo.contains(nome) && nome.length >= 3 -> 40
         else -> 0
+    }
+
+    // Número sem o código do país (55) e sem código de operadora; null se não for possível
+    private fun semPais(numero: String): String? {
+        var d = numero.filter { it.isDigit() }.trimStart('0')
+        if (d.startsWith("55") && d.length >= 12) d = d.substring(2)
+        else if (d.length >= 12) d = d.substring(2)
+        return d.ifBlank { null }
+    }
+
+    private fun numeroWhatsapp(numero: String): String {
+        val bruto = numero.filter { it.isDigit() }
+        if (bruto.startsWith("55") && bruto.length >= 12) return bruto
+        var d = semPais(numero) ?: return bruto
+        if (d.length <= 9) d = dddPadrao + d
+        return "55$d"
+    }
+
+    // 0 a 1: quanto o nome da agenda parece com o nome falado
+    private fun similaridade(nomeAgenda: String, alvo: String): Double {
+        val ignorar = setOf("do", "da", "de", "dos", "das", "e", "o", "a", "meu", "minha")
+        val a = fonetica(normalizar(nomeAgenda)).split(" ").filter { it.isNotBlank() && it !in ignorar }
+        val b = fonetica(alvo).split(" ").filter { it.isNotBlank() && it !in ignorar }
+        if (a.isEmpty() || b.isEmpty()) return 0.0
+        if (a == b) return 1.0
+        var soma = 0.0
+        for (t in b) soma += a.maxOf { parecido(it, t) }
+        var media = soma / b.size
+        if (parecido(a.first(), b.first()) >= 0.85) media += 0.05
+        return media.coerceAtMost(1.0)
+    }
+
+    private fun parecido(x: String, y: String): Double {
+        if (x == y) return 1.0
+        if (x.length >= 3 && y.length >= 3 && (x.startsWith(y) || y.startsWith(x))) return 0.9
+        val d = distancia(x, y)
+        return 1.0 - d.toDouble() / maxOf(x.length, y.length)
+    }
+
+    private fun distancia(x: String, y: String): Int {
+        val ant = IntArray(y.length + 1) { it }
+        val atual = IntArray(y.length + 1)
+        for (i in 1..x.length) {
+            atual[0] = i
+            for (j in 1..y.length) {
+                val custo = if (x[i - 1] == y[j - 1]) 0 else 1
+                atual[j] = minOf(atual[j - 1] + 1, ant[j] + 1, ant[j - 1] + custo)
+            }
+            System.arraycopy(atual, 0, ant, 0, atual.size)
+        }
+        return ant[y.length]
+    }
+
+    // Aproxima a escrita do som em português: Thaís ~ Tais, Kelly ~ Keli, Luiz ~ Luis
+    private fun fonetica(s: String): String {
+        var t = s
+        listOf(
+            "ph" to "f", "th" to "t", "y" to "i", "w" to "v", "k" to "c", "qu" to "c",
+            "ss" to "s", "sc" to "s", "z" to "s", "lh" to "li", "nh" to "ni",
+            "ce" to "se", "ci" to "si", "ge" to "je", "gi" to "ji", "ch" to "x"
+        ).forEach { (de, para) -> t = t.replace(de, para) }
+        t = t.replace("h", "")
+        return t.replace(Regex("(.)\\1+"), "$1")
     }
 
     private fun normalizar(s: String): String =
