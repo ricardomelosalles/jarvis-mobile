@@ -183,6 +183,39 @@ object Regras {
         return ("esquece" in f || "esqueca" in f) && "conversa" in f
     }
 
+    // "Cancela", "deixa pra lá", "nada": desiste do pedido na hora, sem passar pela IA.
+    // Só vale a frase inteira: "cancela o alarme das 7" continua sendo um comando.
+    enum class Desistir { NAO, CANCELAR, AGRADECER }
+
+    private val desistencias = setOf(
+        "cancela", "cancelar", "cancele", "cancelado", "cancela isso", "cancela tudo", "pode cancelar",
+        "deixa", "deixa pra la", "deixa para la", "deixa quieto", "deixa isso", "esquece", "esquece isso",
+        "esqueca", "nada", "nada nao", "nao", "nao nada", "nao e nada", "nao foi nada", "nao precisa",
+        "nao quero", "nao quero nada", "para", "pare", "parar", "chega", "foi engano", "engano",
+        "errei", "desculpa", "foi sem querer", "sem querer", "ninguem te chamou", "volta a dormir"
+    )
+    private val agradecimentos = setOf(
+        "obrigado", "obrigada", "brigado", "muito obrigado", "valeu", "valeu mesmo", "so isso",
+        "era so isso", "e so isso", "ta bom obrigado", "beleza obrigado", "ok obrigado", "tudo certo obrigado"
+    )
+
+    fun desistencia(fala: String): Desistir {
+        val f = pergunta(fala).removeSuffix(" jarvis").trim()
+        return when (f) {
+            in desistencias -> Desistir.CANCELAR
+            in agradecimentos -> Desistir.AGRADECER
+            else -> Desistir.NAO
+        }
+    }
+
+    // Quanto tempo esperar alguém começar a falar depois do "Sim, senhor?" (antes era o Google
+    // que decidia, e às vezes levava 8 s ou mais para o JARVIS voltar a ouvir o "Jarvis")
+    fun esperaPorFalaMs(confirmando: Boolean, viaFone: Boolean): Long = when {
+        confirmando -> 6000L // "Ligo para Fulano?": dá tempo de pensar
+        viaFone -> 5000L
+        else -> 4000L
+    }
+
     // "Jarvis, atualiza" / "procura atualização" / "tem atualização?"
     fun pedeAtualizar(fala: String): Boolean {
         val f = pergunta(fala)
