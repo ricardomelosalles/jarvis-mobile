@@ -17,20 +17,16 @@ object Gravador {
     private var arquivo: File? = null
     private var aoTerminar: ((File?, Int) -> Unit)? = null
     private var inicio = 0L
-    private var ultimaVoz = 0L
-    private var falou = false
-    private var piso = -1.0                  // ruído de fundo, medido durante a gravação
-
-    private const val SILENCIO_FIM = 2000L   // silêncio depois de falar que encerra a gravação
-    private const val ESPERA_MAX = 8000L     // se não falar nada nesse tempo, cancela
-    private const val DURACAO_MAX = 60000L   // no máximo 1 minuto
+    private var detector = DetectorDeVoz() // decide quando o recado terminou (testado em Regras.kt)
 
     fun gravando() = gravador != null
 
     // Termina na hora (toque na tela ou no botão do fone). Devolve true se estava gravando.
+    // Quem toca para terminar quer enviar: guarda o áudio se já tiver mais de 1,5 s.
     fun finalizar(): Boolean {
         if (gravador == null) return false
-        main.post { parar(falou) }
+        val manter = detector.falou || SystemClock.elapsedRealtime() - inicio > 1500L
+        main.post { parar(manter) }
         return true
     }
 
@@ -68,31 +64,19 @@ object Gravador {
             return
         }
         inicio = SystemClock.elapsedRealtime()
-        ultimaVoz = inicio
-        falou = false
-        piso = -1.0
+        detector = DetectorDeVoz()
         main.postDelayed(vigiar, 300L)
     }
 
+    // Lê o volume a cada 200 ms e pergunta ao detector se o recado acabou
     private val vigiar = object : Runnable {
         override fun run() {
             val r = gravador ?: return
-            val agora = SystemClock.elapsedRealtime()
             val volume = (try { r.maxAmplitude } catch (e: Exception) { 0 }).toDouble()
-            // O ruído de fundo se ajusta sozinho: desce rápido e sobe devagar
-            if (volume > 0) {
-                piso = if (piso < 0 || volume < piso) volume else piso + (volume - piso) * 0.03
-            }
-            val limiar = maxOf(piso * 2.5, 1200.0)
-            if (volume > limiar) {
-                falou = true
-                ultimaVoz = agora
-            }
-            when {
-                !falou && agora - inicio > ESPERA_MAX -> parar(false)
-                falou && agora - ultimaVoz > SILENCIO_FIM -> parar(true)
-                agora - inicio > DURACAO_MAX -> parar(true)
-                else -> main.postDelayed(this, 200L)
+            when (detector.ler(volume, SystemClock.elapsedRealtime() - inicio)) {
+                DetectorDeVoz.Estado.SEM_VOZ -> parar(false)
+                DetectorDeVoz.Estado.TERMINOU -> parar(true)
+                DetectorDeVoz.Estado.CONTINUA -> main.postDelayed(this, 200L)
             }
         }
     }
