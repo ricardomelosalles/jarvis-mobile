@@ -310,12 +310,20 @@ class RegrasTest {
         data class Caso(val texto: String, val palavras: List<PalavraOuvida>, val musica: Boolean)
         conferir("jarvis", listOf(
             Caso("jarvis", listOf(PalavraOuvida("jarvis", 0.97, 1.0, 1.5)), false) to true,
-            Caso("jarvis", listOf(PalavraOuvida("jarvis", 0.9, 1.0, 1.5)), false) to false,
-            Caso("jarvis", listOf(PalavraOuvida("jarvis", 0.96, 1.0, 1.5)), true) to false,
+            Caso("jarvis", listOf(PalavraOuvida("jarvis", 0.85, 1.0, 1.5)), false) to true,
+            Caso("jarvis", listOf(PalavraOuvida("jarvis", 0.75, 1.0, 1.5)), false) to false,
+            Caso("jarvis", listOf(PalavraOuvida("jarvis", 0.93, 1.0, 1.5)), true) to false,
             Caso("jarvis", listOf(PalavraOuvida("jarvis", 0.985, 1.0, 1.5)), true) to true,
-            Caso("[unk] jarvis", listOf(PalavraOuvida("[unk]", 1.0, 0.0, 0.4), PalavraOuvida("jarvis", 0.95, 0.5, 1.0)), false) to true,
+            // curtinho demais: "garçom", "já vi", "chave"
+            Caso("jarvis", listOf(PalavraOuvida("jarvis", 1.0, 1.0, 1.3)), false) to false,
+            Caso("jarvis", listOf(PalavraOuvida("jarvis", 1.0, 1.0, 1.4)), false) to true,
+            Caso("jarvis", listOf(PalavraOuvida("jarvis", 1.0, 1.0, 2.6)), false) to false,
+            Caso("[unk] jarvis", listOf(PalavraOuvida("[unk]", 1.0, 0.0, 0.4), PalavraOuvida("jarvis", 0.95, 0.75, 1.25)), false) to true,
+            Caso("[unk] jarvis", listOf(PalavraOuvida("[unk]", 1.0, 0.0, 0.4), PalavraOuvida("jarvis", 0.95, 0.5, 1.0)), false) to false,
+            Caso("jarvis [unk]", listOf(PalavraOuvida("jarvis", 1.0, 0.0, 0.5), PalavraOuvida("[unk]", 1.0, 0.55, 1.0)), false) to false,
+            Caso("jarvis jarvis", listOf(PalavraOuvida("jarvis", 1.0, 0.8, 1.25), PalavraOuvida("jarvis", 1.0, 1.3, 1.7)), false) to false,
             Caso("[unk] [unk] jarvis", listOf(PalavraOuvida("[unk]", 1.0, 0.0, 0.5), PalavraOuvida("[unk]", 1.0, 0.6, 1.2), PalavraOuvida("jarvis", 0.97, 2.0, 2.5)), false) to true,
-            Caso("[unk] [unk] jarvis", listOf(PalavraOuvida("[unk]", 1.0, 0.0, 0.5), PalavraOuvida("[unk]", 1.0, 0.6, 1.2), PalavraOuvida("jarvis", 0.95, 2.0, 2.5)), false) to false,
+            Caso("[unk] [unk] jarvis", listOf(PalavraOuvida("[unk]", 1.0, 0.0, 0.5), PalavraOuvida("[unk]", 1.0, 0.6, 1.2), PalavraOuvida("jarvis", 0.78, 2.0, 2.5)), false) to false,
             Caso("[unk] jarvis [unk]", listOf(PalavraOuvida("[unk]", 1.0, 0.0, 0.5), PalavraOuvida("jarvis", 0.99, 0.55, 1.0), PalavraOuvida("[unk]", 1.0, 1.05, 1.5)), false) to false,
             Caso("[unk] [unk] jarvis", listOf(PalavraOuvida("jarvis", 0.99, 2.0, 2.5)), false) to false,
             Caso("[unk] [unk] jarvis [unk]", listOf(PalavraOuvida("[unk]", 1.0, 0.0, 0.5), PalavraOuvida("[unk]", 1.0, 0.6, 1.0), PalavraOuvida("jarvis", 0.99, 1.5, 2.0), PalavraOuvida("[unk]", 1.0, 2.1, 2.5)), false) to false,
@@ -324,96 +332,52 @@ class RegrasTest {
         )) { Regras.decidirJarvis(it.texto, it.palavras, it.musica).acordar }
     }
 
-    // Volume simulado: fala varia como sílabas; ruído oscila em volta do nível do ambiente
-    private val perfilFala = listOf(0.67, 1.5, 1.0, 0.63, 1.25, 0.87)
-    private val perfilRuido = listOf(0.8, 1.2, 1.0, 0.9)
-    private fun fala(seg: Double, base: Double) = (0 until (seg * 5).toInt()).map { base * perfilFala[it % 6] }
-    private fun ruido(seg: Double, nivel: Double) = (0 until (seg * 5).toInt()).map { nivel * perfilRuido[it % 4] }
-
-    // Devolve o estado final e o momento (ms) em que o gravador decidiu parar
-    private fun gravar(volumes: List<Double>): Pair<DetectorDeVoz.Estado, Long> {
-        val d = DetectorDeVoz()
-        volumes.forEachIndexed { i, v ->
-            val ms = 300L + i * 200L
-            val e = d.ler(v, ms)
-            if (e != DetectorDeVoz.Estado.CONTINUA) return e to ms
+    // Volume a cada 20 ms: (de, até, nível) em segundos; fora dos trechos fica o ruído de fundo
+    private fun volume(fundo: Double, total: Double, vararg trechos: Triple<Double, Double, Double>): Regras.VolumeOuvido {
+        val v = Regras.VolumeOuvido()
+        val n = Math.round(total / 0.02).toInt()
+        for (i in 0 until n) {
+            val t = i * 0.02 + 0.01
+            val nivel = trechos.firstOrNull { t >= it.first && t < it.second }?.third ?: fundo
+            // o ruído oscila um pouco, como no microfone de verdade
+            v.adicionarQuadro(nivel * (if (i % 3 == 0) 1.2 else if (i % 3 == 1) 0.85 else 1.0))
         }
-        return DetectorDeVoz.Estado.CONTINUA to 0L
+        return v
     }
 
     @Test
-    fun gravadorEncerraNaHoraCerta() {
-        val T = DetectorDeVoz.Estado.TERMINOU
-        val S = DetectorDeVoz.Estado.SEM_VOZ
-        // (nome, volumes, estado esperado, momento em que a fala acabou em ms; o certo é parar 1,2 a 3 s depois)
-        val casos = listOf(
-            Triple("casa, recado de 5 s", ruido(0.4, 300.0) + fala(5.0, 6000.0) + ruido(6.0, 300.0), T to 5400L),
-            Triple("casa, recado de 20 s", ruido(0.4, 300.0) + fala(20.0, 6000.0) + ruido(6.0, 300.0), T to 20400L),
-            Triple("ventilador, recado de 15 s", ruido(0.4, 1500.0) + fala(15.0, 7000.0) + ruido(6.0, 1500.0), T to 15400L),
-            Triple("correndo, recado de 10 s", ruido(0.4, 3000.0) + fala(10.0, 9000.0) + ruido(6.0, 3000.0), T to 10400L),
-            Triple("fala baixa, recado de 10 s", ruido(0.4, 300.0) + fala(10.0, 2500.0) + ruido(6.0, 300.0), T to 10400L),
-            Triple("fala logo no bip, 8 s", fala(8.0, 6000.0) + ruido(6.0, 400.0), T to 8000L),
-            Triple("pausa de 1,2 s no meio", ruido(0.4, 300.0) + fala(3.0, 6000.0) + ruido(1.2, 300.0) + fala(4.0, 6000.0) + ruido(6.0, 300.0), T to 8600L),
-            Triple("ninguém fala", ruido(12.0, 500.0), S to 0L),
-            Triple("vento sem fala", ruido(12.0, 3500.0), S to 0L),
-            Triple("recado de 70 s (limite de 1 minuto)", ruido(0.4, 300.0) + fala(70.0, 6000.0) + ruido(3.0, 300.0), T to 58000L)
-        )
-        val erros = casos.mapNotNull { (nome, volumes, esperado) ->
-            val (estado, ms) = gravar(volumes)
-            val (estadoCerto, fimDaFala) = esperado
-            val ok = estado == estadoCerto &&
-                (estado != T || ms in (fimDaFala + 1200L)..(fimDaFala + 3000L)) &&
-                (estado != S || ms in 8000L..8500L)
-            if (ok) null else "  gravador: $nome -> $estado aos $ms ms (esperado: $estadoCerto)"
+    fun jarvisSozinhoOuNoMeioDaConversa() {
+        val jarvis = listOf(PalavraOuvida("jarvis", 1.0, 2.0, 2.55))
+        data class Cena(val nome: String, val vol: Regras.VolumeOuvido)
+        conferir("volume", listOf(
+            Cena("casa em silêncio", volume(200.0, 3.2, Triple(2.0, 2.55, 3000.0))) to true,
+            Cena("ventilador forte", volume(1500.0, 3.2, Triple(2.0, 2.55, 6000.0))) to true,
+            Cena("rua, fala baixa", volume(1000.0, 3.2, Triple(2.0, 2.55, 3500.0))) to true,
+            Cena("conversa, pausa e Jarvis", volume(200.0, 3.2, Triple(0.5, 1.5, 3000.0), Triple(2.0, 2.55, 3000.0))) to true,
+            Cena("'já vamos sair'", volume(200.0, 3.2, Triple(2.0, 2.55, 3000.0), Triple(2.55, 3.1, 2800.0))) to false,
+            Cena("'chama o Jarvis'", volume(200.0, 3.2, Triple(1.2, 2.0, 3000.0), Triple(2.0, 2.55, 3000.0))) to false,
+            Cena("acabou de ligar (pouco histórico)", volume(200.0, 1.2, Triple(0.4, 0.95, 3000.0))) to true
+        )) { c ->
+            val palavras = if (c.nome.startsWith("acabou")) listOf(PalavraOuvida("jarvis", 1.0, 0.4, 0.95)) else jarvis
+            Regras.decidirJarvis("jarvis", palavras, false, c.vol).acordar
         }
-        assertEquals("Falhas:\n" + erros.joinToString("\n"), 0, erros.size)
+        // O motivo aparece na tela para ajudar a ajustar
+        val d = Regras.decidirJarvis("jarvis", jarvis, false, volume(200.0, 3.2, Triple(2.0, 2.55, 3000.0), Triple(2.55, 3.1, 2800.0)))
+        assertEquals("a fala continuou logo depois", d.motivo)
     }
 
     @Test
-    fun corridaIgualATelaDoPista() {
-        // Distância: os mesmos valores que o Pista mostra (calculados com o código do próprio Pista)
-        conferir("km", listOf(
-            0.0 to "0,00",
-            50.0 to "0,05",
-            999.995 to "1,00",
-            1005.0 to "1,00",
-            5274.6 to "5,27",
-            10004.999 to "10,00",
-            21097.5 to "21,10",
-            42195.0 to "42,20",
-            1234.5 to "1,23",
-            3005.0 to "3,00",
-            7777.77 to "7,78",
-            15125.0 to "15,13"
-
-        )) { Regras.kmPista(it) }
-        conferir("tempo", listOf(
-            0.0 to "0 segundos", 0.4 to "0 segundos", 59.5 to "1 minuto", 61.0 to "1 minuto e 1 segundo",
-            1935.4 to "32 minutos e 15 segundos", 3600.0 to "1 hora", 3725.6 to "1 hora, 2 minutos e 6 segundos",
-            7325.49 to "2 horas, 2 minutos e 5 segundos"
-        )) { Regras.tempoPista(it) }
-        conferir("ritmo", listOf(
-            365.2 to "6 minutos e 5 segundos", 366.9 to "6 minutos e 7 segundos", 360.0 to "6 minutos",
-            299.5 to "5 minutos", 61.0 to "1 minuto e 1 segundo"
-        )) { Regras.ritmoPista(it) }
-        conferir("resumo", listOf(
-            "running" to "Você está com 5,27 quilômetros em 32 minutos e 15 segundos. Ritmo atual de 6 minutos e 5 segundos, e médio de 6 minutos e 7 segundos por quilômetro.",
-            "paused" to "Corrida pausada. Você está com 5,27 quilômetros em 32 minutos e 15 segundos. Ritmo atual de 6 minutos e 5 segundos, e médio de 6 minutos e 7 segundos por quilômetro.",
-            "idle" to "Não tem nenhuma corrida em andamento no Pista."
-        )) { Regras.resumoPista(it, 5274.6, 1935.4, 365.2, 366.9) }
-        assertEquals("Ritmo médio de 6 minutos e 12 segundos por quilômetro.",
-            Regras.resumoPista("running", 10012.0, 3725.6, Double.NaN, 372.1).substringAfter(". "))
-        assertEquals("O ritmo aparece depois dos primeiros metros.",
-            Regras.resumoPista("running", 30.0, 40.0, Double.NaN, Double.NaN).substringAfter(". "))
+    fun volumeDoMicrofone() {
+        // 0,2 s de som (como o microfone entrega) viram 10 pedaços de 20 ms
+        val v = Regras.VolumeOuvido()
+        val som = ShortArray(3200) { if (it % 2 == 0) 1000 else -1000 }
+        v.adicionar(som, 3200)
+        assertEquals(10L, v.total)
+        v.adicionar(som, 100) // pedaço incompleto fica esperando o resto
+        assertEquals(10L, v.total)
+        v.adicionar(som, 220)
+        assertEquals(11L, v.total)
+        assertEquals(14.5, Regras.percentil(listOf(10.0, 20.0, 30.0, 40.0), 15.0), 1e-9)
     }
 
-    @Test
-    fun vozNaoCortaRespostaLonga() {
-        // A resposta da corrida falada leva uns 17 s na voz do celular; a garantia tem que esperar mais que isso
-        val texto = Regras.resumoPista("running", 5274.6, 1935.4, 365.2, 366.9)
-        val ms = Regras.duracaoFalaMs(texto, 0.95f)
-        assertEquals("garantia curta demais: $ms ms", true, ms >= 20000L)
-        assertEquals("garantia exagerada: $ms ms", true, ms <= 30000L)
-        assertEquals(true, Regras.duracaoFalaMs("Sim, senhor?", 0.95f) in 3000L..5000L)
-    }
-}
+    // Volume simulado: fala varia como síla
