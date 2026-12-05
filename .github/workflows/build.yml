@@ -4,6 +4,10 @@ on:
   push:
   workflow_dispatch:
 
+# Permite publicar a versão nova para o app se atualizar pela internet
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -23,8 +27,17 @@ jobs:
           mkdir -p app/src/main/assets
           mv vosk-model-small-en-us-0.15 app/src/main/assets/model-en-us
           cat /proc/sys/kernel/random/uuid > app/src/main/assets/model-en-us/uuid
+      - name: Testar as regras do JARVIS
+        run: gradle testDebugUnitTest --no-daemon
+      - name: Preparar a chave de assinatura
+        env:
+          JARVIS_KEYSTORE: ${{ secrets.JARVIS_KEYSTORE }}
+        run: |
+          if [ -z "$JARVIS_KEYSTORE" ]; then echo "Falta o Secret JARVIS_KEYSTORE"; exit 1; fi
+          echo "$JARVIS_KEYSTORE" | base64 -d > app/jarvis.jks
       - name: Compilar
         env:
+          JARVIS_KEY_SENHA: ${{ secrets.JARVIS_KEY_SENHA }}
           JARVIS_URL: ${{ secrets.JARVIS_URL }}
           JARVIS_TOKEN: ${{ secrets.JARVIS_TOKEN }}
         run: gradle assembleDebug --no-daemon
@@ -32,3 +45,15 @@ jobs:
         with:
           name: jarvis-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Publicar atualização para o app
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk jarvis.apk
+          # confere se o APK saiu com a chave do JARVIS antes de publicar
+          "$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs jarvis.apk | grep -q "CN=JARVIS Ricardo" || { echo "APK sem a chave do JARVIS"; exit 1; }
+          echo '{"versao": ${{ github.run_number }}, "nome": "0.4.${{ github.run_number }}"}' > versao.json
+          gh release create "v${{ github.run_number }}" jarvis.apk versao.json --title "JARVIS 0.4.${{ github.run_number }}" --notes "Build automático aprovado nos testes" --latest
+          # guarda só as 5 versões mais recentes
+          gh release list --limit 100 --json tagName --jq '.[5:][].tagName' | xargs -r -n1 gh release delete -y --cleanup-tag
