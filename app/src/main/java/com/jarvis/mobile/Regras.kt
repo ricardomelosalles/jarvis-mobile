@@ -371,35 +371,104 @@ object Regras {
     }
 
     // ---------- 7) A palavra "Jarvis" ----------
+    // Regras calibradas em 2.200 simulações com o mesmo reconhecedor do app (frases em português,
+    // ventilador, rua e música): o "Jarvis" vale quando foi dito sozinho, com pausa antes e depois.
 
     data class PalavraOuvida(val palavra: String, val conf: Double, val inicio: Double, val fim: Double)
     data class DecisaoJarvis(val acordar: Boolean, val motivo: String?)
 
-    // texto = frase inteira que o reconhecedor ouviu; palavras = cada palavra com confiança e tempo
-    fun decidirJarvis(texto: String, palavras: List<PalavraOuvida>, musicaTocando: Boolean): DecisaoJarvis {
+    // Volume do microfone em pedaços de 20 ms, contados desde que o JARVIS começou a ouvir
+    // (o mesmo relógio que o reconhecedor usa para dizer onde cada palavra começa e termina).
+    class VolumeOuvido(private val capacidade: Int = 1000) {
+        private val quadros = DoubleArray(capacidade)
+        var total = 0L
+            private set
+        private var soma = 0.0
+        private var amostras = 0
+
+        fun adicionar(som: ShortArray, n: Int) {
+            for (i in 0 until n) {
+                val v = som[i].toDouble()
+                soma += v * v
+                if (++amostras == AMOSTRAS_POR_QUADRO) {
+                    adicionarQuadro(Math.sqrt(soma / AMOSTRAS_POR_QUADRO))
+                    soma = 0.0
+                    amostras = 0
+                }
+            }
+        }
+
+        fun adicionarQuadro(volume: Double) {
+            quadros[(total % capacidade).toInt()] = volume
+            total++
+        }
+
+        // Pedaços entre os instantes de e ate (em segundos) que ainda estão guardados
+        private fun trecho(de: Double, ate: Double): List<Double> {
+            val i0 = maxOf((de / QUADRO).toLong(), total - capacidade, 0L)
+            val i1 = minOf((ate / QUADRO).toLong(), total)
+            return (i0 until i1).map { quadros[(it % capacidade).toInt()] }
+        }
+
+        // null = silêncio antes e depois do "Jarvis"; senão, explica o que ouviu em volta
+        fun falaPerto(inicio: Double, fim: Double): String? {
+            val historico = trecho(inicio - 3.0, inicio)
+            val piso = if (historico.size >= 10) percentil(historico, 15.0)
+                else percentil(trecho(0.0, fim).ifEmpty { listOf(0.0) }, 10.0)
+            val limite = piso * 2.5 + 150.0
+            fun falando(t: List<Double>) = if (t.isEmpty()) 0.0 else t.count { it > limite }.toDouble() / t.size
+            val antes = falando(trecho(maxOf(0.0, inicio - 0.43), maxOf(0.0, inicio - 0.08)))
+            val depois = falando(trecho(fim + 0.08, fim + 0.33))
+            return when {
+                antes > 0.25 -> "tinha alguém falando logo antes"
+                depois > 0.25 -> "a fala continuou logo depois"
+                else -> null
+            }
+        }
+
+        companion object {
+            const val QUADRO = 0.02
+            const val AMOSTRAS_POR_QUADRO = 320 // 20 ms a 16 kHz
+        }
+    }
+
+    // Igual ao numpy.percentile (interpolação linear), usado nas simulações
+    fun percentil(valores: List<Double>, p: Double): Double {
+        val v = valores.sorted()
+        val pos = (v.size - 1) * p / 100.0
+        val i = pos.toInt()
+        val frac = pos - i
+        return if (i + 1 < v.size) v[i] + (v[i + 1] - v[i]) * frac else v[i]
+    }
+
+    // texto = frase inteira que o reconhecedor ouviu; palavras = cada palavra com confiança e tempo;
+    // volume = som em volta (null nos testes que só olham as palavras)
+    fun decidirJarvis(
+        texto: String,
+        palavras: List<PalavraOuvida>,
+        musicaTocando: Boolean,
+        volume: VolumeOuvido? = null
+    ): DecisaoJarvis {
         val falado = texto.split(" ").filter { it.isNotBlank() }
-        val minimo = if (musicaTocando) 0.98 else 0.93
+        val minimo = if (musicaTocando) 0.95 else 0.80
         var motivo: String? = null
         palavras.forEachIndexed { i, p ->
             if (p.palavra != "jarvis") return@forEachIndexed
-            if (p.conf < minimo) {
-                motivo = String.format(ptBR, "confiança %.2f", p.conf)
-                return@forEachIndexed
-            }
-            // Regra que já funciona: "Jarvis" sozinho numa frase curta
-            if (falado.size <= 2) return DecisaoJarvis(true, null)
-            // Frase mais longa (ruído acumulado antes do "Jarvis"): só aceita se o reconhecedor deu o tempo
-            // de TODAS as palavras e o "Jarvis" veio isolado por pausas, com confiança ainda maior.
-            // No TikTok o "Jarvis" vem colado em outras palavras, então continua sendo ignorado.
-            val completo = palavras.size == falado.size
+            val duracao = p.fim - p.inicio
             val antes = palavras.getOrNull(i - 1)
             val depois = palavras.getOrNull(i + 1)
-            val pausaAntes = antes == null || p.inicio - antes.fim >= 0.3
-            val pausaDepois = depois == null || depois.inicio - p.fim >= 0.3
-            if (completo && pausaAntes && pausaDepois && p.conf >= minOf(minimo + 0.03, 0.99)) {
-                return DecisaoJarvis(true, null)
+            motivo = when {
+                p.conf < minimo -> String.format(ptBR, "confiança %.2f", p.conf)
+                // "garçom", "já vi", "chave": viram "jarvis" curtinho
+                duracao < 0.38 -> String.format(ptBR, "palavra curta, %.2f s", duracao)
+                duracao > 1.4 -> String.format(ptBR, "palavra longa, %.2f s", duracao)
+                palavras.size != falado.size -> "frase incompleta: ${falado.joinToString(" ")}"
+                (antes != null && p.inicio - antes.fim < 0.3) || (depois != null && depois.inicio - p.fim < 0.3) ->
+                    "colado em outras palavras: ${falado.joinToString(" ")}"
+                // "já vamos sair", "jarra de água": o som parece "Jarvis", mas é o pedaço de uma frase
+                else -> volume?.falaPerto(p.inicio, p.fim)
             }
-            motivo = "frase com ${falado.size} palavras: ${falado.joinToString(" ")}"
+            if (motivo == null) return DecisaoJarvis(true, null)
         }
         return DecisaoJarvis(false, motivo)
     }
