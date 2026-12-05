@@ -14,6 +14,8 @@ object Desbloqueio {
         val a = acao
         acao = null
         if (liberado) a?.invoke()
+        // Digital cancelada: o envio automático do WhatsApp não pode ficar esperando
+        else EnvioAutomatico.desarmar()
     }
 }
 
