@@ -84,6 +84,7 @@ class MainActivity : ComponentActivity() {
 
     private var painelVoz by mutableStateOf(false)
     private var avisos by mutableStateOf<List<Pair<String, () -> Unit>>>(emptyList())
+    private var novidade by mutableStateOf<Atualizador.Novidade?>(null)
 
     private val pedirPermissoes =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -115,6 +116,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         atualizarAvisos()
+        // Procura versão nova no GitHub (no máximo a cada 30 minutos)
+        Atualizador.verificar { v ->
+            novidade = v.novidade
+            atualizarAvisos()
+        }
     }
 
     private fun tocarNaBarra() {
@@ -152,6 +158,11 @@ class MainActivity : ComponentActivity() {
     // Ajustes que o Android não pede sozinho, mas o segundo plano precisa
     private fun atualizarAvisos() {
         val lista = mutableListOf<Pair<String, () -> Unit>>()
+        novidade?.let { n ->
+            lista.add("Nova versão do JARVIS (${n.nome}): toque para atualizar" to {
+                Atualizador.baixarEInstalar(this) { Painel.legenda = it }
+            })
+        }
         if (!Settings.canDrawOverlays(this)) {
             lista.add("Permitir abrir apps em segundo plano" to {
                 abrirAjuste(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
