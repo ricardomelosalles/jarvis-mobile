@@ -81,7 +81,8 @@ class JarvisServico : Service() {
                 aoMostrar = { Painel.legenda = it }
             ).also { it.iniciar() }
         }
-        return START_NOT_STICKY
+        // Se o sistema fechar o JARVIS para economizar bateria, o Android tenta religá-lo sozinho
+        return START_STICKY
     }
 
     override fun onDestroy() {
