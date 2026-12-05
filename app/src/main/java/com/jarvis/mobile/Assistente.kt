@@ -157,6 +157,8 @@ class Assistente(
         esperandoConfirmacao = false
         gravarDepois = null
         cancelarEsperaIA()
+        escutaAtual++
+        desarmarSilencio()
         Gravador.cancelar()
         VozPremium.parar()
         soltarFone()
@@ -228,17 +230,36 @@ class Assistente(
 
     // ---------- 2) Ouvindo o comando (reconhecimento do Google, pt-BR) ----------
 
+    // Cada escuta do comando tem um número: avisos atrasados de uma escuta antiga são ignorados
+    private var escutaAtual = 0
+    private var guardaSilencio: Runnable? = null
+
     private fun ouvirComando() {
         if (pausado) return
         aoMudarEstado(EstadoJarvis.OUVINDO)
+        val vez = ++escutaAtual
         val r = reconhecedor ?: criarReconhecedor().also { reconhecedor = it }
         r.setRecognitionListener(object : OuvinteAndroid {
-            override fun onReadyForSpeech(params: Bundle?) { aoMostrar("Pode falar...") }
-            override fun onBeginningOfSpeech() {}
+            override fun onReadyForSpeech(params: Bundle?) {
+                if (vez != escutaAtual) return
+                aoMostrar("Pode falar...")
+                // Ninguém falou: volta a esperar o "Jarvis" logo, sem esperar o Google desistir
+                armarSilencio(vez, Regras.esperaPorFalaMs(esperandoConfirmacao, viaFone))
+            }
+            override fun onBeginningOfSpeech() {
+                // Começou a falar: o Google encerra sozinho quando a fala termina; isto é só a garantia
+                if (vez == escutaAtual) armarSilencio(vez, 20_000L)
+            }
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() { aoMudarEstado(EstadoJarvis.INTERPRETANDO) }
+            override fun onEndOfSpeech() {
+                if (vez != escutaAtual) return
+                aoMudarEstado(EstadoJarvis.INTERPRETANDO)
+                armarSilencio(vez, 10_000L)
+            }
             override fun onError(error: Int) {
+                if (vez != escutaAtual) return
+                desarmarSilencio()
                 // Sem o pacote offline de português: tenta de novo pela internet
                 if (usarOffline && (error == 12 || error == 13)) {
                     usarOffline = false
@@ -247,22 +268,11 @@ class Assistente(
                     ouvirComando()
                     return
                 }
-                reconhecedor?.destroy()
-                reconhecedor = null
-                // Estava esperando o "sim": avisa em voz alta que cancelou (no fone você não vê a tela)
-                if (esperandoConfirmacao) {
-                    esperandoConfirmacao = false
-                    acaoConfirmar = null
-                    responder("Não ouvi sua resposta, senhor. Cancelei.")
-                    return
-                }
-                aoMostrar(descreverErro(error) + "\nDiga \"Jarvis\" de novo.")
-                ocupado = false
-                soltarFone()
-                soltarFoco()
-                ouvirPalavra()
+                semComando(error)
             }
             override fun onResults(results: Bundle?) {
+                if (vez != escutaAtual) return
+                desarmarSilencio()
                 val fala = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull().orEmpty()
@@ -280,7 +290,47 @@ class Assistente(
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 800L)
         }
+        // Se o reconhecimento nem chegar a ficar pronto, não deixa o JARVIS preso
+        armarSilencio(vez, 8_000L)
         r.startListening(intent)
+    }
+
+    private fun armarSilencio(vez: Int, ms: Long) {
+        guardaSilencio?.let { main.removeCallbacks(it) }
+        val g = Runnable { if (vez == escutaAtual) silencio() }
+        guardaSilencio = g
+        main.postDelayed(g, ms)
+    }
+
+    private fun desarmarSilencio() {
+        guardaSilencio?.let { main.removeCallbacks(it) }
+        guardaSilencio = null
+    }
+
+    // Passou o tempo sem ninguém falar: encerra a escuta do comando na hora
+    private fun silencio() {
+        escutaAtual++ // qualquer aviso atrasado desta escuta passa a ser ignorado
+        desarmarSilencio()
+        try { reconhecedor?.cancel() } catch (e: Exception) {}
+        semComando(SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+    }
+
+    // Não veio comando (silêncio ou erro): volta a esperar o "Jarvis"
+    private fun semComando(erro: Int) {
+        reconhecedor?.destroy()
+        reconhecedor = null
+        // Estava esperando o "sim": avisa em voz alta que cancelou (no fone você não vê a tela)
+        if (esperandoConfirmacao) {
+            esperandoConfirmacao = false
+            acaoConfirmar = null
+            responder("Não ouvi sua resposta, senhor. Cancelei.")
+            return
+        }
+        aoMostrar(descreverErro(erro) + "\nDiga \"Jarvis\" de novo.")
+        ocupado = false
+        soltarFone()
+        soltarFoco()
+        ouvirPalavra()
     }
 
     // Usa o reconhecimento do Google se existir (na Xiaomi o padrão pode ser outro)
@@ -313,6 +363,12 @@ class Assistente(
         if (esperandoConfirmacao) {
             confirmar(fala)
             return
+        }
+        // "Cancela", "deixa pra lá", "obrigado": encerra na hora, sem passar pela IA
+        when (Regras.desistencia(fala)) {
+            Regras.Desistir.CANCELAR -> { responder("Certo, senhor."); return }
+            Regras.Desistir.AGRADECER -> { responder("Às ordens, senhor."); return }
+            Regras.Desistir.NAO -> {}
         }
         if (Regras.pedeAtualizar(fala)) {
             procurarAtualizacao()
@@ -692,7 +748,8 @@ class Assistente(
             "Sim, senhor?", "Pois não, senhor?", "Certo, senhor.", "Um momento, senhor.",
             "Como quiser, senhor. Cancelado.", "Não entendi, senhor. Cancelei por segurança.",
             "Não ouvi sua resposta, senhor. Cancelei.", "Não entendi, senhor. Pode repetir?",
-            "Pronto, abrindo a nota.", "Cronômetro iniciado.", "Pode deixar, vou lembrar disso."
+            "Pronto, abrindo a nota.", "Cronômetro iniciado.", "Pode deixar, vou lembrar disso.",
+            "Às ordens, senhor."
         )
     }
 }
