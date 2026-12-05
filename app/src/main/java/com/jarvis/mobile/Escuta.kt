@@ -48,18 +48,20 @@ class Escuta(
             try { rec.setEndpointerDelays(5f, 0.25f, 4f) } catch (e: Throwable) {}
 
             val bloco = TAXA / 5 // 0,2 s, como o leitor original do Vosk
-            val minimo = AudioRecord.getMinBufferSize(TAXA, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val m = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION, TAXA,
-                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(bloco * 4, minimo)
-            )
-            mic = m
-            if (m.state != AudioRecord.STATE_INITIALIZED) {
+            // O reconhecimento do comando (Google) pode levar um instante para soltar o microfone:
+            // tenta abrir até 6 vezes, com 0,3 s entre as tentativas, antes de avisar que está ocupado
+            var m: AudioRecord? = null
+            for (tentativa in 1..6) {
+                if (!ativa) return
+                m = abrirMicrofone(bloco)
+                if (m != null) break
+                try { Thread.sleep(300) } catch (e: InterruptedException) { return }
+            }
+            if (m == null) {
                 if (ativa) aoErro("O microfone está ocupado por outro app.")
                 return
             }
-            m.startRecording()
+            mic = m
             val som = ShortArray(bloco)
             while (ativa) {
                 val n = m.read(som, 0, bloco)
@@ -78,6 +80,31 @@ class Escuta(
             try { mic?.release() } catch (e: Exception) {}
             try { reconhecedor?.close() } catch (e: Exception) {}
         }
+    }
+
+    // Abre e liga o microfone; devolve null se ele ainda estiver ocupado
+    @SuppressLint("MissingPermission")
+    private fun abrirMicrofone(bloco: Int): AudioRecord? {
+        val minimo = AudioRecord.getMinBufferSize(TAXA, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val m = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION, TAXA,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(bloco * 4, minimo)
+            )
+        } catch (e: Exception) {
+            return null
+        }
+        if (m.state != AudioRecord.STATE_INITIALIZED) {
+            m.release()
+            return null
+        }
+        try { m.startRecording() } catch (e: Exception) {}
+        if (m.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            m.release()
+            return null
+        }
+        return m
     }
 
     companion object {
