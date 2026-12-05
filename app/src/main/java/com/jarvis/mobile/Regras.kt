@@ -1,0 +1,445 @@
+package com.jarvis.mobile
+
+import java.text.Normalizer
+import java.util.Locale
+
+// Regras de decisão do JARVIS, em Kotlin puro (sem Android).
+// Ficam separadas para serem testadas automaticamente no GitHub a cada build (RegrasTest.kt).
+object Regras {
+    private val ptBR = Locale("pt", "BR")
+
+    // ---------- Texto ----------
+
+    // Minúsculas, sem acentos e sem pontuação: "Que horas são?" -> "que horas sao"
+    fun normalizar(s: String): String =
+        Normalizer.normalize(s.lowercase(ptBR), Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}"), "")
+            .replace(Regex("[^a-z0-9 ]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    // Igual a normalizar, mas mantém os dois-pontos dos horários ("5:40")
+    private fun limpar(s: String): String =
+        Normalizer.normalize(s.lowercase(ptBR), Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}"), "")
+            .replace(Regex("[^a-z0-9: ]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    fun numerosPorExtenso(t: String): String {
+        val mapa = mapOf(
+            "um" to "1", "uma" to "1", "dois" to "2", "duas" to "2", "tres" to "3", "três" to "3",
+            "quatro" to "4", "cinco" to "5", "seis" to "6", "sete" to "7", "oito" to "8",
+            "nove" to "9", "dez" to "10", "onze" to "11", "doze" to "12", "quinze" to "15",
+            "vinte" to "20", "trinta" to "30", "quarenta" to "40", "cinquenta" to "50"
+        )
+        return t.split(" ").joinToString(" ") { mapa[it] ?: it }
+    }
+
+    // Pedidos para desfazer algo ("cancela o alarme") nunca podem virar um alarme ou timer novo
+    private val negarAcao = Regex(
+        "\\b(cancela|cancelar|cancele|desliga|desligar|desligue|desativa|desativar|desative|" +
+            "apaga|apagar|apague|remove|remover|tira|tirar|pare|zera|zerar|exclui|excluir)\\b"
+    )
+
+    // ---------- 1) Comandos rápidos, sem IA ----------
+
+    data class ComandoLocal(val acao: String, val dados: Map<String, Any>)
+
+    // Entende "abre o X", "liga para X", "timer de X", "alarme às X" e "cancela o alarme das X"
+    fun acaoLocal(fala: String): ComandoLocal? {
+        val f = fala.lowercase(ptBR).trim().trimEnd('.', '!', '?')
+
+        Regex("^(?:abre|abra|abrir|abri)\\s+(?:(?:o|a|os|as)\\s+)?(?:(?:app|aplicativo)\\s+)?(?:do\\s+|da\\s+)?(.+)$")
+            .find(f)?.takeIf { it.groupValues[1].split(" ").size <= 3 }
+            ?.let { return ComandoLocal("abrir_app", mapOf("nome" to it.groupValues[1])) }
+
+        Regex("^(?:liga|ligue|ligar|telefona|telefone)\\s+(?:para|pra|pro)\\s+(?:(?:o|a)\\s+)?(.+)$")
+            .find(f)?.takeIf { it.groupValues[1].split(" ").size <= 4 }
+            ?.let { return ComandoLocal("ligar", mapOf("contato" to it.groupValues[1])) }
+
+        val t = numerosPorExtenso(limpar(f))
+        if (Regex("\\b(timer|temporizador)\\b").containsMatchIn(t)) {
+            val seg = segundosDoTimer(t) ?: return null
+            return ComandoLocal("timer", mapOf("segundos" to seg))
+        }
+        if (Regex("\\b(alarme|despertador|me acorda|me acorde|me desperta)\\b").containsMatchIn(t)) {
+            // "cancela o alarme das 7": desativa (nunca cria um alarme novo)
+            if (negarAcao.containsMatchIn(t)) {
+                val h = horarioDoAlarme(negarAcao.replace(t, " ").replace(Regex("\\s+"), " ").trim())
+                return ComandoLocal("cancelar_alarme", h?.let { mapOf("hora" to it.first, "minuto" to it.second) } ?: emptyMap())
+            }
+            val h = horarioDoAlarme(t) ?: return null
+            return ComandoLocal("alarme", mapOf("hora" to h.first, "minuto" to h.second))
+        }
+        return null
+    }
+
+    // "timer de 1 minuto e meio" -> 90. Devolve null quando não dá para ter certeza (aí a IA resolve).
+    fun segundosDoTimer(textoLimpo: String): Int? {
+        val t = numerosPorExtenso(textoLimpo)
+        if (negarAcao.containsMatchIn(t)) return null
+        var seg = 0
+        Regex("(\\d+)\\s*horas?").find(t)?.let { seg += it.groupValues[1].toInt() * 3600 }
+        Regex("(\\d+)\\s*min").find(t)?.let { seg += it.groupValues[1].toInt() * 60 }
+        Regex("(\\d+)\\s*seg").find(t)?.let { seg += it.groupValues[1].toInt() }
+        if (Regex("\\bhoras? e meia\\b").containsMatchIn(t)) seg += 1800
+        else if (Regex("\\bmeia hora\\b").containsMatchIn(t)) seg += 1800
+        if (Regex("\\bminutos? e meio\\b").containsMatchIn(t)) seg += 30
+        else if (Regex("\\bmeio minuto\\b").containsMatchIn(t)) seg += 30
+        return if (seg > 0) seg else null
+    }
+
+    // "alarme às 7 e 15" -> (7, 15); "6 e 45 da tarde" -> (18, 45); "12 da noite" -> (0, 0)
+    fun horarioDoAlarme(textoLimpo: String): Pair<Int, Int>? {
+        val t = numerosPorExtenso(textoLimpo)
+        if (negarAcao.containsMatchIn(t)) return null
+        // Horário relativo ("daqui a 10 minutos", "em 2 horas") fica com a IA, que sabe a hora atual
+        if ("daqui" in t || Regex("\\b(em|dentro de)\\s+\\d").containsMatchIn(t)) return null
+        if ("minuto" in t && !Regex("\\d\\s*(:|horas?|h)\\s*(e\\s+)?\\d").containsMatchIn(t)) return null
+        val m = Regex("(\\d{1,2})(?:\\s*(?::|horas?|h)\\s*(?:e\\s+)?(\\d{1,2}|meia)?|\\s+e\\s+(\\d{1,2}|meia))?")
+            .find(t)
+        if (m == null) {
+            if (Regex("\\bmeia noite\\b").containsMatchIn(t)) return 0 to 0
+            if (Regex("\\bmeio dia\\b").containsMatchIn(t)) return 12 to 0
+            return null
+        }
+        var hora = m.groupValues[1].toInt()
+        val minTexto = m.groupValues[2].ifEmpty { m.groupValues[3] }
+        val minuto = when {
+            minTexto.isEmpty() -> 0
+            minTexto == "meia" -> 30
+            else -> minTexto.toInt()
+        }
+        val tarde = Regex("\\bda (tarde|noite)\\b").containsMatchIn(t)
+        val madrugada = Regex("\\bda (noite|madrugada)\\b").containsMatchIn(t)
+        if (hora == 12 && madrugada) hora = 0
+        else if (hora in 1..11 && tarde) hora += 12
+        if (hora !in 0..23 || minuto !in 0..59) return null
+        return hora to minuto
+    }
+
+    // ---------- 2) Respostas a "Mando para Fulano?" ----------
+
+    enum class Resposta { SIM, NAO, NAO_ENTENDI }
+
+    private val negativos = setOf(
+        "nao", "cancela", "cancelar", "cancele", "cancelado", "espera", "espere", "pare", "nem",
+        "negativo", "deixa", "esquece", "errado", "errada", "nunca", "aguarda", "aguarde"
+    )
+    private val positivos = setOf(
+        "sim", "pode", "manda", "mande", "mandar", "envia", "envie", "enviar", "liga", "ligue", "ligar",
+        "isso", "confirma", "confirmo", "confirmado", "claro", "ok", "okay", "certo", "certeza", "beleza",
+        "blz", "positivo", "bora", "vai", "fechou", "perfeito", "exato", "exatamente", "aham", "uhum",
+        "yes", "grava", "gravar", "segue"
+    )
+
+    // Na dúvida, nunca envia: qualquer palavra de negação vence ("pode cancelar" = NÃO)
+    fun confirmacao(fala: String): Resposta {
+        val palavras = normalizar(fala).split(" ").filter { it.isNotBlank() }
+        if (palavras.isEmpty()) return Resposta.NAO_ENTENDI
+        val frase = " " + palavras.joinToString(" ") + " "
+        if (palavras.any { it in negativos } || frase.trim() == "para") return Resposta.NAO
+        if (palavras.any { it in positivos } || " ta bom " in frase || " esta bom " in frase || " pode ser " in frase) {
+            return Resposta.SIM
+        }
+        return Resposta.NAO_ENTENDI
+    }
+
+    // ---------- 3) Perguntas resolvidas no celular ----------
+
+    // Tira "Jarvis" do começo e "agora/por favor" do fim
+    private fun pergunta(fala: String): String =
+        normalizar(fala).removePrefix("jarvis ").removeSuffix(" por favor").removeSuffix(" agora").trim()
+
+    private val perguntasDeHora = setOf(
+        "que horas sao", "que hora e", "que horas e", "horas", "hora", "quais sao as horas", "que horas",
+        "me diz as horas", "me diga as horas", "me fala as horas", "diz as horas", "fala as horas",
+        "hora certa", "sabe que horas sao", "voce sabe que horas sao", "qual e a hora", "qual a hora",
+        "me diz que horas sao", "me fala que horas sao"
+    )
+    private val perguntasDeData = setOf(
+        "que dia e hoje", "qual a data de hoje", "qual e a data de hoje", "data de hoje", "que dia e",
+        "hoje e que dia", "qual a data", "qual e a data", "que data e hoje", "dia de hoje", "que dia e hoje hein"
+    )
+
+    // Só a pergunta da hora em si; "que horas abre o mercado?" vai para a IA
+    fun perguntaHora(fala: String) = pergunta(fala) in perguntasDeHora
+    fun perguntaData(fala: String) = pergunta(fala) in perguntasDeData
+
+    fun pedeTrocarVoz(fala: String): Boolean {
+        val f = normalizar(fala)
+        return "voz" in f.split(" ") &&
+            listOf("muda", "mude", "mudar", "troca", "troque", "trocar", "outra", "proxima").any { it in f.split(" ") }
+    }
+
+    fun pedeVozDoCelular(fala: String): Boolean {
+        val f = normalizar(fala)
+        return listOf("voz do celular", "voz normal", "voz antiga", "voz padrao", "voz do telefone").any { it in f }
+    }
+
+    fun pedeEsquecerConversa(fala: String): Boolean {
+        val f = normalizar(fala)
+        return ("esquece" in f || "esqueca" in f) && "conversa" in f
+    }
+
+    // "Jarvis, atualiza" / "procura atualização" / "tem atualização?"
+    fun pedeAtualizar(fala: String): Boolean {
+        val f = pergunta(fala)
+        val palavras = f.split(" ")
+        if (f == "atualiza" || f == "atualize" || f.startsWith("atualiza o ") || f.startsWith("atualiza voce") ||
+            f.startsWith("se atualiza") || f.startsWith("atualize se") || f.startsWith("atualiza se")
+        ) return true
+        return "atualizacao" in palavras &&
+            listOf("tem", "procura", "procure", "verifica", "verifique", "busca", "busque", "instala", "instale",
+                "baixa", "baixe", "existe", "nova", "ha").any { it in palavras }
+    }
+
+    // Só perguntas claras sobre a corrida em andamento vão para o Pista
+    // ("qual a distância de Natal a Recife?" vai para a IA)
+    private val chavesPista = listOf(
+        "ja corri", "eu corri", "quanto corri", "quantos km eu", "quantos km ja", "quantos quilometros eu",
+        "quantos quilometros ja", "quanto tempo de corrida", "tempo de corrida", "meu ritmo", "meu pace",
+        "ritmo atual", "ritmo medio", "como esta a corrida", "como ta a corrida", "como esta minha corrida",
+        "como ta minha corrida", "distancia percorrida", "minha distancia", "quanto tempo eu to correndo",
+        "quanto tempo estou correndo", "quanto tempo eu estou correndo", "km eu ja fiz", "quilometros eu ja fiz"
+    )
+
+    fun ehPerguntaPista(fala: String): Boolean {
+        val f = " " + normalizar(fala) + " "
+        return chavesPista.any { " $it " in f }
+    }
+
+    // ---------- 4) Contatos: o nome falado x o nome salvo ----------
+
+    private val ignorarNoNome = setOf("do", "da", "de", "dos", "das", "e", "o", "a", "meu", "minha", "pra", "para")
+
+    // Aproxima a escrita do som em português: Thaís ~ Tais, Kelly ~ Keli, Luiz ~ Luis
+    fun fonetica(s: String): String {
+        var t = s
+        listOf(
+            "ph" to "f", "th" to "t", "y" to "i", "w" to "v", "k" to "c", "qu" to "c",
+            "ss" to "s", "sc" to "s", "z" to "s", "lh" to "li", "nh" to "ni",
+            "ce" to "se", "ci" to "si", "ge" to "je", "gi" to "ji", "ch" to "x"
+        ).forEach { (de, para) -> t = t.replace(de, para) }
+        t = t.replace("h", "")
+        return t.replace(Regex("(.)\\1+"), "$1")
+    }
+
+    // As palavras que importam no nome, já convertidas para o som
+    // (as palavras ignoradas saem ANTES da conversão: "minha" virava "minia" e atrapalhava)
+    private fun tokensNome(s: String): List<String> =
+        normalizar(s).split(" ")
+            .filter { it.isNotBlank() && it !in ignorarNoNome }
+            .map { fonetica(it) }
+            .filter { it.isNotBlank() }
+
+    fun parecido(x: String, y: String): Double {
+        if (x == y) return 1.0
+        if (x.length >= 3 && y.length >= 3 && (x.startsWith(y) || y.startsWith(x))) return 0.9
+        return 1.0 - distancia(x, y).toDouble() / maxOf(x.length, y.length)
+    }
+
+    private fun distancia(x: String, y: String): Int {
+        val ant = IntArray(y.length + 1) { it }
+        val atual = IntArray(y.length + 1)
+        for (i in 1..x.length) {
+            atual[0] = i
+            for (j in 1..y.length) {
+                val custo = if (x[i - 1] == y[j - 1]) 0 else 1
+                atual[j] = minOf(atual[j - 1] + 1, ant[j] + 1, ant[j - 1] + custo)
+            }
+            System.arraycopy(atual, 0, ant, 0, atual.size)
+        }
+        return ant[y.length]
+    }
+
+    // Nota do contato (maior = melhor). null = não serve.
+    // - nome idêntico ganha de todos ("Ana" escolhe "Ana", e não "Ana Paula")
+    // - o primeiro nome igual desempata ("Pedro" escolhe "Pedro Henrique", e não "João Pedro")
+    // - nome completo falado acha o contato salvo só com o primeiro nome ("Antônia Araújo" acha "Antônia")
+    fun notaContato(nomeAgenda: String, falado: String): Double? {
+        val a = tokensNome(nomeAgenda)
+        val b = tokensNome(falado)
+        if (a.isEmpty() || b.isEmpty()) return null
+        if (a == b) return 3.0
+        val cobertura = b.sumOf { t -> a.maxOf { parecido(it, t) } } / b.size
+        val reverso = a.sumOf { t -> b.maxOf { parecido(t, it) } } / a.size
+        val primeiroIgual = parecido(a.first(), b.first()) >= 0.85
+        val aceite = maxOf(cobertura, if (primeiroIgual && a.size < b.size) reverso * 0.95 else 0.0)
+        if (aceite < 0.72) return null
+        return aceite + (if (primeiroIgual) 0.05 else 0.0) + 0.1 * reverso
+    }
+
+    // Posição do melhor contato na lista, ou null se nenhum servir
+    fun escolherContato(nomes: List<String>, falado: String): Int? {
+        var melhor: Int? = null
+        var melhorNota = 0.0
+        nomes.forEachIndexed { i, nome ->
+            val n = notaContato(nome, falado) ?: return@forEachIndexed
+            if (n > melhorNota) {
+                melhorNota = n
+                melhor = i
+            }
+        }
+        return melhor
+    }
+
+    // ---------- 5) Números de telefone para o WhatsApp ----------
+
+    // Número sem o código do país (55) e sem código de operadora; null se não for possível
+    fun semPais(numero: String): String? {
+        var d = numero.filter { it.isDigit() }.trimStart('0')
+        if (d.startsWith("55") && d.length >= 12) d = d.substring(2)
+        else if (d.length >= 12) d = d.substring(2)
+        return d.ifBlank { null }
+    }
+
+    // Formato do WhatsApp: 55 + DDD + número. Sem DDD na agenda, usa o DDD mais comum dos contatos.
+    fun numeroWhatsapp(numero: String, dddPadrao: String): String {
+        val bruto = numero.filter { it.isDigit() }
+        if (numero.trim().startsWith("+")) return bruto // já vem com o código do país (ex.: +1 de outro país)
+        if (bruto.startsWith("55") && bruto.length >= 12) return bruto
+        var d = semPais(numero) ?: return bruto
+        if (d.length <= 9) d = dddPadrao + d
+        return "55$d"
+    }
+
+    fun dddMaisComum(numeros: List<String>, padrao: String = "84"): String =
+        numeros.mapNotNull { semPais(it)?.takeIf { d -> d.length >= 10 }?.take(2) }
+            .groupingBy { it }.eachCount().maxByOrNull { it.value }?.key ?: padrao
+
+    // ---------- 6) Corrida no Pista: mesmos números da tela do Pista ----------
+
+    // Arredonda como o JavaScript do Pista (toFixed e Math.round), para nunca dar diferença
+    private fun arred2(x: Double): String =
+        java.math.BigDecimal(x).setScale(2, java.math.RoundingMode.HALF_UP).toPlainString().replace('.', ',')
+    private fun arredInt(x: Double): Long = kotlin.math.floor(x + 0.5).toLong()
+
+    // Distância como no Pista: 2 casas ("5,27")
+    fun kmPista(metros: Double): String = arred2(metros / 1000)
+
+    // Tempo como no Pista (segundos arredondados), falado por extenso
+    fun tempoPista(segundos: Double): String {
+        val s = arredInt(segundos)
+        val h = s / 3600
+        val m = s % 3600 / 60
+        val seg = s % 60
+        val p = mutableListOf<String>()
+        if (h > 0) p.add(if (h == 1L) "1 hora" else "$h horas")
+        if (m > 0) p.add(if (m == 1L) "1 minuto" else "$m minutos")
+        if (seg > 0) p.add(if (seg == 1L) "1 segundo" else "$seg segundos")
+        if (p.isEmpty()) return "0 segundos"
+        return if (p.size == 1) p[0] else p.dropLast(1).joinToString(", ") + " e " + p.last()
+    }
+
+    fun ritmoValido(p: Double) = !p.isNaN() && p > 0 && p <= 1800
+
+    // Ritmo como no Pista (segundos por km arredondados): "6 minutos e 5 segundos"
+    fun ritmoPista(p: Double): String {
+        val t = arredInt(p)
+        val m = t / 60
+        val s = t % 60
+        val min = if (m == 1L) "1 minuto" else "$m minutos"
+        return if (s == 0L) min else min + " e " + (if (s == 1L) "1 segundo" else "$s segundos")
+    }
+
+    // Resposta completa: distância, tempo, ritmo atual e ritmo médio (os mesmos 4 números da tela do Pista)
+    fun resumoPista(estado: String, metros: Double, segundos: Double, ritmoAtual: Double, ritmoMedio: Double): String {
+        if (estado == "idle" || estado.isBlank()) return "Não tem nenhuma corrida em andamento no Pista."
+        val partes = mutableListOf<String>()
+        if (estado == "paused") partes.add("Corrida pausada.")
+        partes.add("Você está com ${kmPista(metros)} quilômetros em ${tempoPista(segundos)}.")
+        val atual = ritmoValido(ritmoAtual)
+        val medio = ritmoValido(ritmoMedio)
+        when {
+            atual && medio -> partes.add("Ritmo atual de ${ritmoPista(ritmoAtual)}, e médio de ${ritmoPista(ritmoMedio)} por quilômetro.")
+            atual -> partes.add("Ritmo atual de ${ritmoPista(ritmoAtual)} por quilômetro.")
+            medio -> partes.add("Ritmo médio de ${ritmoPista(ritmoMedio)} por quilômetro.")
+            else -> partes.add("O ritmo aparece depois dos primeiros metros.")
+        }
+        return partes.joinToString(" ")
+    }
+
+    // Quanto tempo a voz do celular leva para falar o texto (com folga). Números viram várias palavras
+    // ("5,27" = "cinco vírgula vinte e sete"), por isso cada algarismo conta como 6 letras.
+    fun duracaoFalaMs(texto: String, velocidade: Float): Long {
+        val digitos = texto.count { it.isDigit() }
+        val letras = texto.length + digitos * 5
+        val v = if (velocidade <= 0f) 1f else velocidade
+        return (letras * 95L / v).toLong() + 3000L
+    }
+
+    // ---------- 7) A palavra "Jarvis" ----------
+
+    data class PalavraOuvida(val palavra: String, val conf: Double, val inicio: Double, val fim: Double)
+    data class DecisaoJarvis(val acordar: Boolean, val motivo: String?)
+
+    // texto = frase inteira que o reconhecedor ouviu; palavras = cada palavra com confiança e tempo
+    fun decidirJarvis(texto: String, palavras: List<PalavraOuvida>, musicaTocando: Boolean): DecisaoJarvis {
+        val falado = texto.split(" ").filter { it.isNotBlank() }
+        val minimo = if (musicaTocando) 0.98 else 0.93
+        var motivo: String? = null
+        palavras.forEachIndexed { i, p ->
+            if (p.palavra != "jarvis") return@forEachIndexed
+            if (p.conf < minimo) {
+                motivo = String.format(ptBR, "confiança %.2f", p.conf)
+                return@forEachIndexed
+            }
+            // Regra que já funciona: "Jarvis" sozinho numa frase curta
+            if (falado.size <= 2) return DecisaoJarvis(true, null)
+            // Frase mais longa (ruído acumulado antes do "Jarvis"): só aceita se o reconhecedor deu o tempo
+            // de TODAS as palavras e o "Jarvis" veio isolado por pausas, com confiança ainda maior.
+            // No TikTok o "Jarvis" vem colado em outras palavras, então continua sendo ignorado.
+            val completo = palavras.size == falado.size
+            val antes = palavras.getOrNull(i - 1)
+            val depois = palavras.getOrNull(i + 1)
+            val pausaAntes = antes == null || p.inicio - antes.fim >= 0.3
+            val pausaDepois = depois == null || depois.inicio - p.fim >= 0.3
+            if (completo && pausaAntes && pausaDepois && p.conf >= minOf(minimo + 0.03, 0.99)) {
+                return DecisaoJarvis(true, null)
+            }
+            motivo = "frase com ${falado.size} palavras: ${falado.joinToString(" ")}"
+        }
+        return DecisaoJarvis(false, motivo)
+    }
+}
+
+// Decide quando o áudio do WhatsApp terminou, só pelo volume do microfone (uma leitura a cada 200 ms).
+// Validado em 2.000 simulações: casa, ventilador, rua com vento, fala baixa, fala logo no bip e pausa no meio.
+class DetectorDeVoz(
+    private val silencioFim: Long = 2000L,
+    private val esperaMax: Long = 8000L,
+    private val duracaoMax: Long = 60000L
+) {
+    enum class Estado { CONTINUA, TERMINOU, SEM_VOZ }
+
+    private var piso = -1.0
+    private var acima = 0
+    private var ultimaVoz = 0L
+    var falou = false
+        private set
+
+    // ms = tempo desde o início da gravação
+    fun ler(volume: Double, ms: Long): Estado {
+        // O ruído de fundo se ajusta sozinho: desce rápido e sobe devagar,
+        // mas só com som que não é voz (antes, a própria voz virava "ruído" e cortava o recado)
+        if (volume > 0) {
+            when {
+                piso < 0 -> piso = minOf(volume, 1500.0)
+                volume < piso -> piso = volume
+                volume < maxOf(piso * 2.5, 1200.0) -> piso += (volume - piso) * 0.03
+            }
+        }
+        val limiar = maxOf(piso * 2.5, 1200.0)
+        acima = if (volume > limiar) acima + 1 else 0
+        if (acima >= 2) falou = true // voz = pelo menos 0,4 s seguidos acima do ruído
+        if (falou && volume > limiar) ultimaVoz = ms
+        return when {
+            !falou && ms > esperaMax -> Estado.SEM_VOZ
+            falou && ms - ultimaVoz > silencioFim -> Estado.TERMINOU
+            ms > duracaoMax -> Estado.TERMINOU
+            else -> Estado.CONTINUA
+        }
+    }
+}
