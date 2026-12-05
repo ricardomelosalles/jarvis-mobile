@@ -14,7 +14,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
-import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -29,7 +28,8 @@ data class ResultadoAcao(
 
 class Acoes(private val context: Context) {
 
-    private data class Contato(val nome: String, val numero: String)
+    // internacional = o número já vem completo do WhatsApp (país + DDD), não mexer
+    private data class Contato(val nome: String, val numero: String, val internacional: Boolean = false)
 
     init {
         Memoria.iniciar(context)
@@ -37,7 +37,7 @@ class Acoes(private val context: Context) {
 
     fun executar(acao: String, d: JSONObject): ResultadoAcao {
         val r = escolher(acao, d)
-        val sensivel = acao !in listOf("alarme", "timer")
+        val sensivel = acao !in listOf("alarme", "timer", "cancelar_alarme")
         // Com a tela bloqueada, avisa que vai pedir a digital (a ligação avisa depois do "sim")
         return if (sensivel && r.executar != null && !r.confirmarAntes && telaBloqueada()) {
             r.copy(fala = r.fala + " Confirme com a digital.")
@@ -50,9 +50,10 @@ class Acoes(private val context: Context) {
         "audio_whatsapp" -> audioWhatsapp(d.optString("contato"))
         "criar_nota" -> criarNota(d.optString("titulo"), d.optString("texto"))
         "alarme" -> alarme(d.optInt("hora", -1), d.optInt("minuto", 0), d.optString("rotulo"))
+        "cancelar_alarme" -> cancelarAlarme(d.optInt("hora", -1), d.optInt("minuto", 0))
         "timer" -> timer(d.optInt("segundos", 0), d.optString("rotulo"))
         "lembrete" -> lembrete(d.optString("titulo"), d.optString("inicio"))
-        "abrir_app" -> if (normalizar(d.optString("nome")).contains("cronometro")) {
+        "abrir_app" -> if (Regras.normalizar(d.optString("nome")).contains("cronometro")) {
             ResultadoAcao(Cronometro.comando("iniciar"))
         } else abrirApp(d.optString("nome"))
         "cronometro" -> ResultadoAcao(Cronometro.comando(d.optString("operacao", "consultar")))
@@ -86,7 +87,7 @@ class Acoes(private val context: Context) {
         }
         val c = buscarContato(nome, whatsapp = true)
             ?: return ResultadoAcao("Não encontrei $nome nos seus contatos. Tente falar o nome como está salvo na agenda.")
-        val numero = numeroWhatsapp(c.numero)
+        val numero = if (c.internacional) c.numero else Regras.numeroWhatsapp(c.numero, dddPadrao)
         val uri = Uri.parse("https://wa.me/$numero?text=" + Uri.encode(mensagem))
         return ResultadoAcao(
             // Confirma o nome completo antes, para não mandar para a pessoa errada
@@ -111,7 +112,7 @@ class Acoes(private val context: Context) {
         }
         val c = buscarContato(nome, whatsapp = true)
             ?: return ResultadoAcao("Não encontrei $nome nos seus contatos. Tente falar o nome como está salvo na agenda.")
-        val numero = numeroWhatsapp(c.numero)
+        val numero = if (c.internacional) c.numero else Regras.numeroWhatsapp(c.numero, dddPadrao)
         return ResultadoAcao(
             fala = "Pode falar o áudio para ${c.nome} depois do bip. Quando terminar, fique em silêncio.",
             gravar = { arquivo, segundos ->
@@ -186,6 +187,31 @@ class Acoes(private val context: Context) {
         )
     }
 
+    // Pede ao relógio para desativar o alarme daquele horário (ou o que está tocando).
+    // Se o relógio do celular não aceitar o pedido, abre a lista de alarmes.
+    private fun cancelarAlarme(hora: Int, minuto: Int): ResultadoAcao {
+        val temHora = hora in 0..23 && minuto in 0..59
+        val texto = if (temHora) String.format(Locale("pt", "BR"), "%02d:%02d", hora, minuto) else ""
+        val pedido = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
+            if (temHora) {
+                putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE, AlarmClock.ALARM_SEARCH_MODE_TIME)
+                putExtra(AlarmClock.EXTRA_HOUR, hora)
+                putExtra(AlarmClock.EXTRA_MINUTES, minuto)
+            }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return ResultadoAcao(
+            fala = if (temHora) "Desativando o alarme das $texto, senhor." else "Desativando o alarme, senhor.",
+            executar = {
+                try {
+                    context.startActivity(pedido)
+                } catch (e: Exception) {
+                    iniciar(Intent(AlarmClock.ACTION_SHOW_ALARMS))
+                }
+            }
+        )
+    }
+
     private fun timer(segundos: Int, rotulo: String): ResultadoAcao {
         if (segundos <= 0) return ResultadoAcao("De quanto tempo é o timer?")
         val min = segundos / 60
@@ -231,7 +257,7 @@ class Acoes(private val context: Context) {
 
     private fun abrirApp(nome: String): ResultadoAcao {
         val pm = context.packageManager
-        val alvo = normalizar(nome)
+        val alvo = Regras.normalizar(nome)
         val apps = pm.queryIntentActivities(
             Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
         )
@@ -239,7 +265,7 @@ class Acoes(private val context: Context) {
         var melhorPontos = 0
         for (app in apps) {
             val rotulo = app.loadLabel(pm).toString()
-            val pontos = pontuar(normalizar(rotulo), alvo)
+            val pontos = pontuar(Regras.normalizar(rotulo), alvo)
             if (pontos > melhorPontos) {
                 melhorPontos = pontos
                 melhor = rotulo to app.activityInfo.packageName
@@ -253,35 +279,25 @@ class Acoes(private val context: Context) {
 
     // ---------- Ajudantes ----------
 
-    // Procura o contato aceitando pequenas diferenças de grafia e de pronúncia
+    // Procura o contato aceitando pequenas diferenças de grafia e de pronúncia (regras em Regras.kt)
     private fun buscarContato(nome: String, whatsapp: Boolean = false): Contato? {
         val digitos = nome.filter { it.isDigit() }
         if (digitos.length >= 8) return Contato(nome, digitos)
-        val alvo = normalizar(nome)
-        if (alvo.isBlank()) return null
+        if (Regras.normalizar(nome).isBlank()) return null
+        val agenda = contatosTelefone()
         // No WhatsApp, procura primeiro entre quem tem WhatsApp; se não achar, na agenda toda
-        if (whatsapp) melhorContato(contatosWhatsapp(), alvo)?.let { return it }
-        return melhorContato(contatosTelefone(), alvo)
+        if (whatsapp) melhorContato(contatosWhatsapp(), nome)?.let { return it }
+        return melhorContato(agenda, nome)
     }
 
-    private fun melhorContato(lista: List<Contato>, alvo: String): Contato? {
-        var melhor: Contato? = null
-        var melhorPontos = 0.0
-        for (c in lista) {
-            val p = similaridade(c.nome, alvo)
-            if (p > melhorPontos) {
-                melhorPontos = p
-                melhor = c
-            }
-        }
-        return if (melhorPontos >= 0.72) melhor else null
-    }
+    private fun melhorContato(lista: List<Contato>, falado: String): Contato? =
+        Regras.escolherContato(lista.map { it.nome }, falado)?.let { lista[it] }
 
     // Contatos da agenda com telefone (prefere o celular quando há mais de um número)
     private fun contatosTelefone(): List<Contato> {
         val porNome = LinkedHashMap<String, Contato>()
         val celulares = HashSet<String>()
-        val ddds = HashMap<String, Int>()
+        val numeros = mutableListOf<String>()
         val cursor = try {
             context.contentResolver.query(
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
@@ -298,14 +314,14 @@ class Acoes(private val context: Context) {
                 val n = it.getString(0) ?: continue
                 val numero = it.getString(1) ?: continue
                 val celular = it.getInt(2) == ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE
-                semPais(numero)?.takeIf { d -> d.length >= 10 }?.let { d -> ddds[d.take(2)] = (ddds[d.take(2)] ?: 0) + 1 }
+                numeros.add(numero)
                 if (!porNome.containsKey(n) || (celular && n !in celulares)) {
                     porNome[n] = Contato(n, numero)
                     if (celular) celulares.add(n)
                 }
             }
         }
-        dddPadrao = ddds.maxByOrNull { it.value }?.key ?: "84"
+        dddPadrao = Regras.dddMaisComum(numeros)
         return porNome.values.toList()
     }
 
@@ -326,7 +342,7 @@ class Acoes(private val context: Context) {
                 val n = it.getString(0) ?: continue
                 val jid = it.getString(1) ?: continue
                 val numero = jid.substringBefore("@").filter { c -> c.isDigit() }
-                if (numero.length >= 10 && lista.none { c -> c.nome == n }) lista.add(Contato(n, numero))
+                if (numero.length >= 10 && lista.none { c -> c.nome == n }) lista.add(Contato(n, numero, internacional = true))
             }
         }
         return lista
@@ -342,76 +358,6 @@ class Acoes(private val context: Context) {
         alvo.contains(nome) && nome.length >= 3 -> 40
         else -> 0
     }
-
-    // Número sem o código do país (55) e sem código de operadora; null se não for possível
-    private fun semPais(numero: String): String? {
-        var d = numero.filter { it.isDigit() }.trimStart('0')
-        if (d.startsWith("55") && d.length >= 12) d = d.substring(2)
-        else if (d.length >= 12) d = d.substring(2)
-        return d.ifBlank { null }
-    }
-
-    private fun numeroWhatsapp(numero: String): String {
-        val bruto = numero.filter { it.isDigit() }
-        if (bruto.startsWith("55") && bruto.length >= 12) return bruto
-        var d = semPais(numero) ?: return bruto
-        if (d.length <= 9) d = dddPadrao + d
-        return "55$d"
-    }
-
-    // 0 a 1: quanto o nome da agenda parece com o nome falado
-    private fun similaridade(nomeAgenda: String, alvo: String): Double {
-        val ignorar = setOf("do", "da", "de", "dos", "das", "e", "o", "a", "meu", "minha")
-        val a = fonetica(normalizar(nomeAgenda)).split(" ").filter { it.isNotBlank() && it !in ignorar }
-        val b = fonetica(alvo).split(" ").filter { it.isNotBlank() && it !in ignorar }
-        if (a.isEmpty() || b.isEmpty()) return 0.0
-        if (a == b) return 1.0
-        var soma = 0.0
-        for (t in b) soma += a.maxOf { parecido(it, t) }
-        var media = soma / b.size
-        if (parecido(a.first(), b.first()) >= 0.85) media += 0.05
-        return media.coerceAtMost(1.0)
-    }
-
-    private fun parecido(x: String, y: String): Double {
-        if (x == y) return 1.0
-        if (x.length >= 3 && y.length >= 3 && (x.startsWith(y) || y.startsWith(x))) return 0.9
-        val d = distancia(x, y)
-        return 1.0 - d.toDouble() / maxOf(x.length, y.length)
-    }
-
-    private fun distancia(x: String, y: String): Int {
-        val ant = IntArray(y.length + 1) { it }
-        val atual = IntArray(y.length + 1)
-        for (i in 1..x.length) {
-            atual[0] = i
-            for (j in 1..y.length) {
-                val custo = if (x[i - 1] == y[j - 1]) 0 else 1
-                atual[j] = minOf(atual[j - 1] + 1, ant[j] + 1, ant[j - 1] + custo)
-            }
-            System.arraycopy(atual, 0, ant, 0, atual.size)
-        }
-        return ant[y.length]
-    }
-
-    // Aproxima a escrita do som em português: Thaís ~ Tais, Kelly ~ Keli, Luiz ~ Luis
-    private fun fonetica(s: String): String {
-        var t = s
-        listOf(
-            "ph" to "f", "th" to "t", "y" to "i", "w" to "v", "k" to "c", "qu" to "c",
-            "ss" to "s", "sc" to "s", "z" to "s", "lh" to "li", "nh" to "ni",
-            "ce" to "se", "ci" to "si", "ge" to "je", "gi" to "ji", "ch" to "x"
-        ).forEach { (de, para) -> t = t.replace(de, para) }
-        t = t.replace("h", "")
-        return t.replace(Regex("(.)\\1+"), "$1")
-    }
-
-    private fun normalizar(s: String): String =
-        Normalizer.normalize(s.lowercase(Locale("pt", "BR")), Normalizer.Form.NFD)
-            .replace(Regex("\\p{M}"), "")
-            .replace(Regex("[^a-z0-9 ]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
 
     private fun instalado(pacote: String): Boolean = try {
         context.packageManager.getPackageInfo(pacote, 0)
