@@ -8,13 +8,15 @@ android {
     namespace = "com.jarvis.mobile"
     compileSdk = 35
 
-    // Assinatura fixa: permite instalar atualizações por cima
+    // Assinatura própria e secreta: só o GitHub do Ricardo consegue assinar atualizações do JARVIS.
+    // A chave vem dos Secrets (JARVIS_KEYSTORE e JARVIS_KEY_SENHA); sem ela, o GitHub nem gera o APK.
+    val chaveJarvis = file("jarvis.jks")
     signingConfigs {
-        getByName("debug") {
-            storeFile = file("debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        create("jarvis") {
+            storeFile = chaveJarvis
+            storePassword = System.getenv("JARVIS_KEY_SENHA") ?: ""
+            keyAlias = "jarvis"
+            keyPassword = System.getenv("JARVIS_KEY_SENHA") ?: ""
         }
     }
 
@@ -22,8 +24,10 @@ android {
         applicationId = "com.jarvis.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3"
+        // Cada build do GitHub recebe um número maior: é assim que o app sabe que há atualização
+        val numeroDoBuild = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 4
+        versionCode = numeroDoBuild
+        versionName = "0.4.$numeroDoBuild"
 
         // Etapa 3: endereço e senha da função de IA (vêm dos Secrets do GitHub)
         buildConfigField("String", "JARVIS_URL", "\"${System.getenv("JARVIS_URL") ?: ""}\"")
@@ -31,6 +35,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (chaveJarvis.exists()) signingConfig = signingConfigs.getByName("jarvis")
+        }
         release {
             isMinifyEnabled = false
         }
@@ -60,4 +67,15 @@ dependencies {
     // Etapa 2: ouvir a palavra "Jarvis" sem internet
     implementation("com.alphacephei:vosk-android:0.3.75@aar")
     implementation("net.java.dev.jna:jna:5.18.1@aar")
+
+    // Testes automáticos das regras (rodam no GitHub antes de gerar o APK)
+    testImplementation("junit:junit:4.13.2")
+}
+
+// Se um teste falhar, mostra no GitHub qual frase deu errado
+tasks.withType<Test>().configureEach {
+    testLogging {
+        events("failed")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
 }
