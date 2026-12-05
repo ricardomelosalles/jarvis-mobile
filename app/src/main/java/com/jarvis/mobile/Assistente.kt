@@ -15,15 +15,12 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import org.json.JSONObject
 import org.vosk.Model
-import org.vosk.Recognizer
-import org.vosk.android.SpeechService
 import org.vosk.android.StorageService
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import android.speech.RecognitionListener as OuvinteAndroid
-import org.vosk.android.RecognitionListener as OuvinteVosk
 
 data class VozInfo(val nome: String, val rotulo: String)
 
@@ -38,7 +35,8 @@ class Assistente(
     private val acoes = Acoes(context)
 
     private var modelo: Model? = null
-    private var vigia: SpeechService? = null
+    private var vigia: Escuta? = null
+    private var ultimaEscuta: Escuta? = null
     private var reconhecedor: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsPronto = false
@@ -48,18 +46,20 @@ class Assistente(
     private var ultimaFala = ""
     private var falaPendente: String? = null
     private var contadorFalas = 0
+    private var contadorChamadas = 0
 
-    // Ações no celular (Etapa 4)
+    // Ações no celular
     private var acaoDepois: (() -> Unit)? = null
     private var acaoConfirmar: (() -> Unit)? = null
     private var esperandoConfirmacao = false
     private var gravarDepois: ((File, Int) -> ResultadoAcao)? = null
 
-    // Velocidade (Etapa 5)
+    // Velocidade
     private var usarOffline = true
     private var inicioPedido = 0L
+    private var esperaIA: Runnable? = null
 
-    // Fone Bluetooth (Etapa 5b): microfone do fone só durante a conversa
+    // Fone Bluetooth: microfone do fone só durante a conversa
     private var viaFone = false
     private var foco: AudioFocusRequest? = null
 
@@ -75,10 +75,11 @@ class Assistente(
             }
         }
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(id: String?) {}
+            override fun onStart(id: String?) { main.post { falaComecou(id) } }
             override fun onDone(id: String?) { main.post { concluirFala(id) } }
             override fun onError(id: String?) { main.post { concluirFala(id) } }
         })
+        aquecerVoz()
 
         aoMudarEstado(EstadoJarvis.ESPERA)
         aoMostrar("Preparando a palavra \"Jarvis\"...")
@@ -100,20 +101,22 @@ class Assistente(
             aoMostrar("O JARVIS está pausado. Toque na barra para retomar.")
             return
         }
+        // Durante a gravação de um áudio, tocar na barra (ou no fone) termina a gravação
         if (Gravador.finalizar() || ocupado) return
         ocupado = true
         pararVigia()
         pegarFoco()
         aoMudarEstado(EstadoJarvis.RESPONDENDO)
+        val saudacao = SAUDACOES[contadorChamadas++ % SAUDACOES.size]
         if (!viaFone) {
-            falar("Sim?", ID_CHAMADA)
+            falar(saudacao, ID_CHAMADA)
             return
         }
         this.viaFone = Fone.ligarMicrofone(context)
         aoMostrar(if (this.viaFone) "Ouvindo pelo fone..." else "Não consegui ligar o microfone do fone. Usando o do celular.")
         audioNoFone(this.viaFone)
         // espera o fone entrar no "modo de voz" antes de falar
-        main.postDelayed({ falar("Sim?", ID_CHAMADA) }, if (this.viaFone) 1000L else 0L)
+        main.postDelayed({ falar(saudacao, ID_CHAMADA) }, if (this.viaFone) 1000L else 0L)
     }
 
     // Pausa a música durante toda a conversa e devolve no final
@@ -153,7 +156,9 @@ class Assistente(
         acaoConfirmar = null
         esperandoConfirmacao = false
         gravarDepois = null
+        cancelarEsperaIA()
         Gravador.cancelar()
+        VozPremium.parar()
         soltarFone()
         soltarFoco()
         pararVigia()
@@ -182,52 +187,42 @@ class Assistente(
         val m = modelo ?: return
         if (pausado || ocupado) return
         pararVigia()
-        try {
-            val rec = Recognizer(m, 16000f, "[\"jarvis\", \"[unk]\"]")
-            rec.setWords(true)
-            vigia = SpeechService(rec, 16000f).also { it.startListening(ouvinteVosk) }
-            aoMudarEstado(EstadoJarvis.AGUARDANDO)
-        } catch (e: Exception) {
-            aoMostrar("Erro no microfone: ${e.message}")
-        }
+        val anterior = ultimaEscuta
+        lateinit var esta: Escuta
+        esta = Escuta(
+            m,
+            aoOuvir = { json, volume -> verificar(json, volume, esta) },
+            aoErro = { erro -> main.post { if (vigia === esta) aoMostrar("Erro no microfone: $erro") } }
+        )
+        vigia = esta
+        ultimaEscuta = esta
+        esta.iniciar(anterior)
+        aoMudarEstado(EstadoJarvis.AGUARDANDO)
     }
 
-    private val ouvinteVosk = object : OuvinteVosk {
-        // Só o resultado final conta: o parcial disparava com sons parecidos (TikTok, TV, música)
-        override fun onPartialResult(hipotese: String?) {}
-        override fun onResult(hipotese: String?) { verificar(hipotese) }
-        override fun onFinalResult(hipotese: String?) { verificar(hipotese) }
-        override fun onError(e: Exception?) { aoMostrar("Erro: ${e?.message}") }
-        override fun onTimeout() {}
-    }
-
-    // Aceita o "Jarvis" só com confiança alta; mais exigente quando outro app está tocando som
-    private fun verificar(json: String?) {
+    // Roda no fundo, a cada frase fechada pelo reconhecedor. A decisão fica em Regras.decidirJarvis
+    // (testada automaticamente) e usa também o volume em volta do "Jarvis".
+    private fun verificar(json: String?, volume: Regras.VolumeOuvido, esta: Escuta) {
         if (json == null) return
         val obj = try { JSONObject(json) } catch (e: Exception) { return }
-        // "Jarvis" tem que vir sozinho (seguido de pausa), não no meio de uma fala corrida
-        val falado = obj.optString("text").split(" ").filter { it.isNotBlank() }
-        val palavras = obj.optJSONArray("result") ?: return
-        val audio = context.getSystemService(android.media.AudioManager::class.java)
-        val minimo = if (audio?.isMusicActive == true) 0.98 else 0.93
-        for (i in 0 until palavras.length()) {
-            val p = palavras.optJSONObject(i) ?: continue
-            if (p.optString("word") != "jarvis") continue
-            val conf = p.optDouble("conf", 0.0)
-            if (falado.size <= 2 && conf >= minimo) {
-                main.post { acordar() }
-                return
-            }
-            // Só diagnóstico: mostra por que ignorou (a regra continua a mesma)
-            val motivo = if (falado.size > 2) "frase com ${falado.size} palavras: ${falado.joinToString(" ")}"
-                else String.format(ptBR, "confiança %.2f", conf)
-            main.post { if (!ocupado) aoMostrar("Ouvi \"Jarvis\", mas ignorei ($motivo).") }
+        val lista = obj.optJSONArray("result") ?: return
+        val palavras = (0 until lista.length()).mapNotNull { i ->
+            val p = lista.optJSONObject(i) ?: return@mapNotNull null
+            Regras.PalavraOuvida(p.optString("word"), p.optDouble("conf", 0.0), p.optDouble("start", 0.0), p.optDouble("end", 0.0))
+        }
+        val musica = context.getSystemService(AudioManager::class.java)?.isMusicActive == true
+        val decisao = Regras.decidirJarvis(obj.optString("text"), palavras, musica, volume)
+        if (decisao.acordar) {
+            main.post { if (vigia === esta) acordar() }
+        } else if (decisao.motivo != null) {
+            // Mostra por que ignorou, para ajustar se ele estiver recusando o seu "Jarvis"
+            main.post { if (vigia === esta && !ocupado) aoMostrar("Ouvi \"Jarvis\", mas ignorei (${decisao.motivo}).") }
         }
     }
 
+    // Solta o microfone no fundo, sem travar a tela (antes a tela esperava até 0,2 s)
     private fun pararVigia() {
-        vigia?.stop()
-        vigia?.shutdown()
+        vigia?.parar()
         vigia = null
     }
 
@@ -252,13 +247,16 @@ class Assistente(
                     ouvirComando()
                     return
                 }
+                reconhecedor?.destroy()
+                reconhecedor = null
+                // Estava esperando o "sim": avisa em voz alta que cancelou (no fone você não vê a tela)
                 if (esperandoConfirmacao) {
                     esperandoConfirmacao = false
                     acaoConfirmar = null
+                    responder("Não ouvi sua resposta, senhor. Cancelei.")
+                    return
                 }
                 aoMostrar(descreverErro(error) + "\nDiga \"Jarvis\" de novo.")
-                reconhecedor?.destroy()
-                reconhecedor = null
                 ocupado = false
                 soltarFone()
                 soltarFoco()
@@ -316,6 +314,10 @@ class Assistente(
             confirmar(fala)
             return
         }
+        if (Regras.pedeAtualizar(fala)) {
+            procurarAtualizacao()
+            return
+        }
         val local = comandoLocal(fala)
         if (local != null) {
             aoMudarEstado(EstadoJarvis.EXECUTANDO)
@@ -323,39 +325,73 @@ class Assistente(
             return
         }
         // Perguntas sobre a corrida em andamento no Pista
-        if (Pista.ehPergunta(fala)) {
+        if (Regras.ehPerguntaPista(fala)) {
             aoMudarEstado(EstadoJarvis.EXECUTANDO)
             aoMostrar("Você: $fala\nConsultando o Pista...")
             Pista.consultar(context) { dados ->
-                if (!pausado) responder(Pista.resumo(dados, fala))
+                if (!pausado) responder(Pista.resumo(dados))
             }
             return
         }
         // Ações comuns entendidas no próprio celular, sem esperar a IA
-        val rapida = acaoLocal(fala)
+        val rapida = Regras.acaoLocal(fala)
         if (rapida != null) {
-            executarAcao(fala, rapida.first, rapida.second)
+            executarAcao(fala, rapida.acao, JSONObject(rapida.dados))
             return
         }
+        perguntarIA(fala)
+    }
+
+    // "Jarvis, atualiza": procura versão nova no GitHub, baixa e abre a instalação
+    private fun procurarAtualizacao() {
+        aoMudarEstado(EstadoJarvis.EXECUTANDO)
+        aoMostrar("Procurando atualização...")
+        Atualizador.verificar(forcar = true) { v ->
+            if (pausado) return@verificar
+            val nova = v.novidade
+            when {
+                v.erro != null -> responder("Não consegui verificar as atualizações agora, senhor.")
+                nova == null -> responder("O senhor já está com a versão mais recente.")
+                else -> {
+                    acaoDepois = { Atualizador.baixarEInstalar(context) { aoMostrar(it) } }
+                    responder("Há uma versão nova, senhor. Vou baixar e abrir a instalação.")
+                }
+            }
+        }
+    }
+
+    private fun perguntarIA(fala: String) {
         aoMudarEstado(EstadoJarvis.INTERPRETANDO)
         aoMostrar("Você: $fala\nPensando...")
         val pedido = historico.toList() + ("user" to fala)
-        IA.perguntar(pedido) { resultado ->
+        // Se a IA demorar, avisa em voz alta em vez de ficar mudo
+        cancelarEsperaIA()
+        val aviso = Runnable { if (!pausado) falar("Um momento, senhor.", ID_ESPERA) }
+        esperaIA = aviso
+        main.postDelayed(aviso, 2500L)
+        IA.perguntar(pedido, vozPremium()?.let { VozPremium.nomeCompleto(it) }) { resultado ->
+            cancelarEsperaIA()
             if (pausado) return@perguntar
             resultado
                 .onSuccess { r ->
+                    if (r.vozNaoConfigurada) VozPremium.indisponivel = true
                     val acao = r.acao
                     if (acao != null) {
                         executarAcao(fala, acao, r.dados)
                     } else {
                         guardar(fala, r.texto)
-                        responder(r.texto)
+                        responder(r.texto, r.audio)
                     }
                 }
                 .onFailure { erro ->
-                    responder("Não consegui falar com a inteligência artificial: ${erro.message}")
+                    responder("Desculpe, senhor, não consegui falar com a inteligência artificial: ${erro.message}")
                 }
         }
+    }
+
+    private fun cancelarEsperaIA() {
+        esperaIA?.let { main.removeCallbacks(it) }
+        esperaIA = null
     }
 
     private fun executarAcao(fala: String, acao: String, dados: JSONObject) {
@@ -391,126 +427,125 @@ class Assistente(
         return String.format(ptBR, "\n⏱ %.1f s", s)
     }
 
-    // Entende "abre o X", "liga para X", "timer de X" e "alarme às X" sem a IA
-    private fun acaoLocal(fala: String): Pair<String, JSONObject>? {
-        val f = fala.lowercase(ptBR).trim().trimEnd('.', '!', '?')
-
-        Regex("^(?:abre|abra|abrir|abri)\\s+(?:(?:o|a|os|as)\\s+)?(?:(?:app|aplicativo)\\s+)?(?:do\\s+|da\\s+)?(.+)$")
-            .find(f)?.takeIf { it.groupValues[1].split(" ").size <= 3 }
-            ?.let { return "abrir_app" to JSONObject().put("nome", it.groupValues[1]) }
-
-        Regex("^(?:liga|ligue|ligar|telefona|telefone)\\s+(?:para|pra|pro)\\s+(?:(?:o|a)\\s+)?(.+)$")
-            .find(f)?.takeIf { it.groupValues[1].split(" ").size <= 4 }
-            ?.let { return "ligar" to JSONObject().put("contato", it.groupValues[1]) }
-
-        if (Regex("\\b(timer|temporizador)\\b").containsMatchIn(f)) {
-            val t = numerosPorExtenso(f)
-            var seg = 0
-            Regex("(\\d+)\\s*hora").find(t)?.let { seg += it.groupValues[1].toInt() * 3600 }
-            Regex("(\\d+)\\s*min").find(t)?.let { seg += it.groupValues[1].toInt() * 60 }
-            Regex("(\\d+)\\s*seg").find(t)?.let { seg += it.groupValues[1].toInt() }
-            if ("meia hora" in t) seg += 1800
-            if (seg > 0) return "timer" to JSONObject().put("segundos", seg)
-        }
-
-        if (Regex("\\b(alarme|despertador|me acorda|me acorde)\\b").containsMatchIn(f)) {
-            val t = numerosPorExtenso(f)
-            // "daqui a 10 minutos" e outros casos complicados ficam com a IA
-            if ("daqui" in t || "minuto" in t || "amanhã" in t) return null
-            val m = Regex("(\\d{1,2})(?:\\s*(?::|h|horas?)\\s*(\\d{2})?)?").find(t) ?: return null
-            var hora = m.groupValues[1].toInt()
-            var minuto = m.groupValues[2].toIntOrNull() ?: 0
-            if ("e meia" in t) minuto = 30
-            if (hora < 12 && ("da tarde" in t || "da noite" in t)) hora += 12
-            if (hora in 0..23 && minuto in 0..59) {
-                return "alarme" to JSONObject().put("hora", hora).put("minuto", minuto)
-            }
-        }
-        return null
-    }
-
-    private fun numerosPorExtenso(t: String): String {
-        val mapa = mapOf(
-            "um" to "1", "uma" to "1", "dois" to "2", "duas" to "2", "três" to "3", "tres" to "3",
-            "quatro" to "4", "cinco" to "5", "seis" to "6", "sete" to "7", "oito" to "8",
-            "nove" to "9", "dez" to "10", "onze" to "11", "doze" to "12", "quinze" to "15",
-            "vinte" to "20", "trinta" to "30", "quarenta" to "40", "cinquenta" to "50"
-        )
-        return t.split(" ").joinToString(" ") { mapa[it] ?: it }
-    }
-
     private fun guardar(fala: String, resposta: String) {
         historico.add("user" to fala)
         historico.add("assistant" to resposta)
         while (historico.size > 20) historico.removeAt(0)
     }
 
-    // Resposta ao "Ligo para Fulano?"
+    // Resposta ao "Ligo para Fulano?": na dúvida, nunca envia (regras em Regras.confirmacao)
     private fun confirmar(fala: String) {
         esperandoConfirmacao = false
-        val f = " " + fala.lowercase(ptBR).replace(Regex("[^\\p{L}\\p{N} ]"), " ") + " "
-        val sim = listOf(" sim ", " pode ", " liga ", " ligue ", " isso ", " confirma", " claro ", " manda ", " ok ")
-            .any { it in f } && " não " !in f
         val acao = acaoConfirmar
         acaoConfirmar = null
-        if (sim && acao != null) {
-            acaoDepois = acao
-            responder("Certo.")
-        } else {
-            responder("Tudo bem, cancelei.")
+        when (Regras.confirmacao(fala)) {
+            Regras.Resposta.SIM -> {
+                acaoDepois = acao
+                responder("Certo, senhor.")
+            }
+            Regras.Resposta.NAO -> responder("Como quiser, senhor. Cancelado.")
+            Regras.Resposta.NAO_ENTENDI -> responder("Não entendi, senhor. Cancelei por segurança.")
         }
     }
 
     // Comandos resolvidos no próprio celular (rápidos e sem gastar crédito)
     private fun comandoLocal(fala: String): String? {
-        val f = fala.lowercase(ptBR)
         val agora = Date()
         return when {
-            f.isBlank() -> "Não entendi. Pode repetir?"
-            "que horas" in f || f.trim() == "hora" || "horas são" in f ->
-                "Agora são " + SimpleDateFormat("HH:mm", ptBR).format(agora) + "."
-            "que dia é hoje" in f || "qual a data" in f || "data de hoje" in f ->
-                "Hoje é " + SimpleDateFormat("EEEE, d 'de' MMMM", ptBR).format(agora) + "."
-            ("muda" in f || "mude" in f || "troca" in f || "troque" in f || "outra" in f || "próxima" in f) && "voz" in f ->
-                proximaVoz()
-            "esquece" in f && "conversa" in f -> {
+            fala.isBlank() -> "Não entendi, senhor. Pode repetir?"
+            Regras.perguntaHora(fala) -> "São " + SimpleDateFormat("HH:mm", ptBR).format(agora) + ", senhor."
+            Regras.perguntaData(fala) -> "Hoje é " + SimpleDateFormat("EEEE, d 'de' MMMM", ptBR).format(agora) + "."
+            Regras.pedeVozDoCelular(fala) -> {
+                prefs.edit().putString("voz_premium", "").apply()
+                "Certo, voltei para a voz do celular."
+            }
+            Regras.pedeTrocarVoz(fala) -> proximaVoz()
+            Regras.pedeEsquecerConversa(fala) -> {
                 historico.clear()
-                "Pronto, comecei uma conversa nova."
+                "Pronto, senhor. Começamos uma conversa nova."
             }
             else -> null
         }
     }
 
-    private fun responder(texto: String) {
+    private fun responder(texto: String, audio: String? = null) {
         aoMostrar((if (ultimaFala.isBlank()) "JARVIS: $texto" else "Você: $ultimaFala\nJARVIS: $texto") + tempo())
         inicioPedido = 0L
         aoMudarEstado(EstadoJarvis.RESPONDENDO)
-        falar(texto, ID_RESPOSTA)
+        falar(texto, ID_RESPOSTA, audio)
     }
 
-    // ---------- Voz ----------
+    // ---------- Voz: premium (Google) quando disponível, senão a do celular ----------
 
-    private fun falar(texto: String, tipo: String) {
+    // Nome curto da voz premium escolhida, ou null para usar a voz do celular
+    private fun vozPremium(): String? {
+        if (VozPremium.indisponivel) return null
+        val v = prefs.getString("voz_premium", VozPremium.vozes.first()) ?: return null
+        return v.takeIf { it in VozPremium.vozes }
+    }
+
+    private fun aquecerVoz() {
+        val v = vozPremium() ?: return
+        VozPremium.aquecer(context, v, FRASES_FIXAS)
+    }
+
+    private fun falar(texto: String, tipo: String, audio: String? = null) {
         val id = tipo + (++contadorFalas)
         falaPendente = id
+        tts?.stop()
+        val voz = vozPremium()
+        if (voz != null) {
+            VozPremium.falar(context, texto, voz, audio, viaFone) { ok ->
+                if (falaPendente == id) {
+                    if (ok) concluirFala(id) else falarNoCelular(texto, id)
+                }
+            }
+            return
+        }
+        falarNoCelular(texto, id)
+    }
+
+    private fun falarNoCelular(texto: String, id: String) {
         if (!ttsPronto) {
             concluirFala(id)
             return
         }
         tts?.speak(texto, TextToSpeech.QUEUE_FLUSH, null, id)
-        // Garantia: se o aviso de "terminei de falar" não chegar, segue mesmo assim
-        main.postDelayed({ concluirFala(id) }, 2500L + texto.length * 90L)
+        // Garantia: se o aviso de "terminei de falar" não chegar, segue mesmo assim.
+        // A conta é refeita quando a fala realmente começa (no fone ela demora a começar),
+        // para nunca cortar uma resposta longa no meio.
+        textoFalando = texto
+        armarGuarda(id, Regras.duracaoFalaMs(texto, velocidade()) + (if (viaFone) 4000L else 2000L))
+    }
+
+    private var guardaFala: Runnable? = null
+    private var textoFalando = ""
+
+    private fun armarGuarda(id: String, ms: Long) {
+        guardaFala?.let { main.removeCallbacks(it) }
+        val r = Runnable { concluirFala(id) }
+        guardaFala = r
+        main.postDelayed(r, ms)
+    }
+
+    private fun falaComecou(id: String?) {
+        if (id == null || falaPendente != id) return
+        armarGuarda(id, Regras.duracaoFalaMs(textoFalando, velocidade()))
     }
 
     private fun concluirFala(id: String?) {
         if (id == null || falaPendente != id) return
         falaPendente = null
+        guardaFala?.let { main.removeCallbacks(it) }
+        guardaFala = null
         depoisDeFalar(id)
     }
 
     private fun depoisDeFalar(id: String) {
         if (pausado) return
-        if (id.startsWith(ID_GRAVA)) {
+        if (id.startsWith(ID_ESPERA)) {
+            // "Um momento, senhor." -- continua esperando a IA
+        } else if (id.startsWith(ID_GRAVA)) {
             main.postDelayed({ gravar() }, if (viaFone) 600L else 150L)
         } else if (id.startsWith(ID_CHAMADA) || id.startsWith(ID_CONFIRMA)) {
             // pequena pausa para o microfone ser liberado
@@ -532,10 +567,10 @@ class Assistente(
             return
         }
         aoMudarEstado(EstadoJarvis.OUVINDO)
-        aoMostrar("Gravando o áudio... fique em silêncio para terminar.")
+        aoMostrar("Gravando o áudio... fique em silêncio ou toque na barra para terminar.")
         Gravador.iniciar(context, viaFone) { arquivo, segundos ->
             if (pausado) return@iniciar
-            if (arquivo == null) responder("Não consegui gravar ou não ouvi nada. Cancelei o áudio.")
+            if (arquivo == null) responder("Não consegui gravar ou não ouvi nada, senhor. Cancelei o áudio.")
             else apresentar("(áudio gravado)", depois(arquivo, segundos))
         }
     }
@@ -562,6 +597,7 @@ class Assistente(
 
     // ---------- Escolha de voz (tela "Voz" e comando "muda a voz") ----------
 
+    // Vozes do celular (usadas na tela "Voz" e quando a voz premium não está disponível)
     fun vozes(): List<VozInfo> {
         val lista = try { tts?.voices?.toList() } catch (e: Exception) { null } ?: return emptyList()
         return lista
@@ -576,8 +612,9 @@ class Assistente(
     fun tom(): Float = prefs.getFloat("tom", 0.8f)
     fun velocidade(): Float = prefs.getFloat("velocidade", 0.95f)
 
+    // Escolher uma voz na tela "Voz" passa a usar a voz do celular
     fun escolherVoz(nome: String) {
-        prefs.edit().putString("voz", nome).apply()
+        prefs.edit().putString("voz", nome).putString("voz_premium", "").apply()
         aplicarVoz()
         testarVoz()
     }
@@ -593,10 +630,24 @@ class Assistente(
         pararVigia()
         pegarFoco()
         aoMudarEstado(EstadoJarvis.RESPONDENDO)
-        falar("Olá, Ricardo. Esta é a minha voz.", ID_TESTE)
+        falar("Olá, senhor Ricardo. Esta é a minha voz.", ID_TESTE)
     }
 
+    // "Muda a voz": passa pelas vozes premium e, no fim, pela voz do celular
     private fun proximaVoz(): String {
+        if (VozPremium.indisponivel) return proximaVozDoCelular()
+        val ordem = VozPremium.vozes + ""
+        val atual = prefs.getString("voz_premium", VozPremium.vozes.first()) ?: ""
+        val i = ordem.indexOf(atual).let { if (it < 0) 0 else it }
+        val nova = ordem[(i + 1) % ordem.size]
+        prefs.edit().putString("voz_premium", nova).apply()
+        if (nova.isBlank()) return "Certo, esta é a voz do celular. Para voltar às vozes novas, diga: muda a voz."
+        aquecerVoz()
+        val n = VozPremium.vozes.indexOf(nova) + 1
+        return "Pronto, senhor. Esta é a voz $n de ${VozPremium.vozes.size}. Gostou?"
+    }
+
+    private fun proximaVozDoCelular(): String {
         val lista = vozes()
         if (lista.size < 2) return "Não encontrei outras vozes em português neste celular."
         val atual = lista.indexOfFirst { it.nome == vozAtual() }
@@ -631,5 +682,17 @@ class Assistente(
         private const val ID_TESTE = "teste"
         private const val ID_CONFIRMA = "confirma"
         private const val ID_GRAVA = "grava"
+        private const val ID_ESPERA = "espera"
+
+        // "Sim, senhor?" na maioria das vezes, para responder rápido
+        private val SAUDACOES = listOf("Sim, senhor?", "Sim, senhor?", "Pois não, senhor?")
+
+        // Frases que ficam guardadas no celular para sair na hora com a voz premium
+        private val FRASES_FIXAS = listOf(
+            "Sim, senhor?", "Pois não, senhor?", "Certo, senhor.", "Um momento, senhor.",
+            "Como quiser, senhor. Cancelado.", "Não entendi, senhor. Cancelei por segurança.",
+            "Não ouvi sua resposta, senhor. Cancelei.", "Não entendi, senhor. Pode repetir?",
+            "Pronto, abrindo a nota.", "Cronômetro iniciado.", "Pode deixar, vou lembrar disso."
+        )
     }
 }
