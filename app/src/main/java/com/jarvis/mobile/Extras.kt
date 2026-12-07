@@ -1,7 +1,10 @@
 package com.jarvis.mobile
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
+import org.json.JSONObject
 
 // O que o JARVIS responde e faz depois de um recurso extra
 data class ResultadoExtra(
@@ -12,17 +15,23 @@ data class ResultadoExtra(
 )
 
 // Recursos novos ficam aqui, para não mexer no Assistente a cada etapa.
-// Hoje: mensagens do WhatsApp (ler e responder).
-class Extras(private val context: Context) {
+// Hoje: mensagens do WhatsApp (ler e responder) e a corrida no Pista (comandos e aviso de cada km).
+// avisar = o JARVIS fala sozinho, sem ninguém chamar (devolve false se estiver ocupado)
+class Extras(private val context: Context, private val avisar: (String) -> Boolean) {
 
+    private val main = Handler(Looper.getMainLooper())
     private val caixa get() = LeitorNotificacoes.caixa
     private var pedido: Mensagens.Pedido? = null
+    private var corrida: Corrida.Acao? = null
     private var ofertaLeituraAte = 0L // depois de "Quer que eu leia?", um "sim" lê as mensagens
 
     // Este pedido é para os extras? (chamado antes de tratar)
     fun entende(fala: String): Boolean {
         val oferta = System.currentTimeMillis() < ofertaLeituraAte
         ofertaLeituraAte = 0L
+        pedido = null
+        corrida = Corrida.entender(fala)
+        if (corrida != null) return true
         if (oferta && Regras.confirmacao(fala) == Regras.Resposta.SIM && Mensagens.entender(fala) == null) {
             pedido = Mensagens.Pedido.Ler(null)
             return true
@@ -32,9 +41,131 @@ class Extras(private val context: Context) {
     }
 
     fun tratar(fala: String, pronto: (ResultadoExtra) -> Unit) {
+        corrida?.let { a ->
+            corrida = null
+            comandoCorrida(a, pronto)
+            return
+        }
         val p = pedido ?: return
         pedido = null
         pronto(mensagens(p))
+    }
+
+    // ---------- Corrida no Pista ----------
+
+    private val monitor = Corrida.Monitor()
+    private var acompanhando = false
+    private var avisoPendente: Pair<String, Long>? = null // km para falar quando o JARVIS ficar livre
+
+    // Pergunta ao Pista a cada 10 s durante a corrida (30 s sem corrida) e avisa cada quilômetro
+    fun iniciar() {
+        if (acompanhando) return
+        acompanhando = true
+        main.post(vigiarCorrida)
+    }
+
+    fun parar() {
+        acompanhando = false
+        main.removeCallbacks(vigiarCorrida)
+    }
+
+    private val vigiarCorrida: Runnable = object : Runnable {
+        override fun run() {
+            if (!acompanhando) return
+            Pista.consultar(context) { d ->
+                if (!acompanhando) return@consultar
+                val aviso = monitor.ler(
+                    d?.optString("estado")?.takeIf { it.isNotBlank() },
+                    d?.optInt("km", 0) ?: 0,
+                    d?.optDouble("kmTempo", 0.0) ?: 0.0,
+                    d?.optDouble("ultimoKm", 0.0) ?: 0.0,
+                    d?.optBoolean("voz", true) ?: true
+                )
+                if (aviso != null) avisoPendente = aviso to System.currentTimeMillis()
+                falarAvisoPendente()
+                main.postDelayed(this, if (monitor.acompanhando) 10_000L else 30_000L)
+            }
+        }
+    }
+
+    // Se o JARVIS estiver conversando, guarda o aviso e tenta de novo (até 1 minuto depois)
+    private fun falarAvisoPendente() {
+        val (texto, quando) = avisoPendente ?: return
+        if (System.currentTimeMillis() - quando > 60_000L) {
+            avisoPendente = null
+            return
+        }
+        if (avisar(texto)) avisoPendente = null
+        else main.postDelayed({ falarAvisoPendente() }, 3000L)
+    }
+
+    private fun comandoCorrida(acao: Corrida.Acao, pronto: (ResultadoExtra) -> Unit) {
+        when (acao) {
+            Corrida.Acao.INICIAR -> iniciarCorrida(pronto)
+            Corrida.Acao.PAUSAR -> Pista.comando(context, "pausar") { r -> pronto(respostaCorrida(acao, r)) }
+            Corrida.Acao.CONTINUAR -> Pista.comando(context, "continuar") { r -> pronto(respostaCorrida(acao, r)) }
+            Corrida.Acao.ENCERRAR -> Pista.consultar(context) { d -> pronto(encerrarCorrida(d)) }
+        }
+    }
+
+    private fun respostaCorrida(acao: Corrida.Acao, r: JSONObject?): ResultadoExtra =
+        ResultadoExtra(Corrida.resposta(acao, r?.optString("resultado")?.takeIf { it.isNotBlank() }, r?.optString("estado")))
+
+    // O GPS só pode começar com o Pista na tela: abre o Pista e manda o comando (até 4 tentativas,
+    // porque o Pista pode estar carregando)
+    private fun iniciarCorrida(pronto: (ResultadoExtra) -> Unit) {
+        if (!Pista.abrir(context)) {
+            pronto(ResultadoExtra("Não encontrei o app Pista neste celular, senhor."))
+            return
+        }
+        fun tentar(vez: Int) {
+            Pista.comando(context, "iniciar") { r ->
+                val resultado = r?.optString("resultado")?.takeIf { it.isNotBlank() }
+                when {
+                    resultado == null && vez < 4 -> main.postDelayed({ tentar(vez + 1) }, 2000L)
+                    resultado == null -> Pista.consultar(context) { d ->
+                        // O Pista responde à consulta, mas não ao comando: é a versão antiga
+                        pronto(ResultadoExtra(if (d != null) Corrida.PRECISA_ATUALIZAR else Corrida.resposta(Corrida.Acao.INICIAR, null, null)))
+                    }
+                    else -> {
+                        if (resultado == "iniciando") {
+                            monitor.comecou()
+                            conferirInicio()
+                        }
+                        pronto(respostaCorrida(Corrida.Acao.INICIAR, r))
+                    }
+                }
+            }
+        }
+        main.postDelayed({ tentar(1) }, 1500L)
+    }
+
+    // Se a corrida não começou (o Pista pediu uma permissão na tela ou o celular estava bloqueado), avisa
+    private fun conferirInicio() {
+        main.postDelayed({
+            Pista.consultar(context) { d ->
+                if (d != null && d.optString("estado") == "idle") {
+                    avisar("A corrida ainda não começou, senhor. Confira a tela do Pista.")
+                }
+            }
+        }, 8000L)
+    }
+
+    private fun encerrarCorrida(d: JSONObject?): ResultadoExtra {
+        val estado = d?.optString("estado")
+        if (d == null) return ResultadoExtra(Corrida.resposta(Corrida.Acao.ENCERRAR, null, null))
+        if (estado != "running" && estado != "paused") return ResultadoExtra(Corrida.resposta(Corrida.Acao.ENCERRAR, "nada", estado))
+        val metros = d.optDouble("metros", 0.0)
+        if (metros < 100) return ResultadoExtra(Corrida.resposta(Corrida.Acao.ENCERRAR, "curta", estado))
+        return ResultadoExtra(
+            Corrida.perguntaEncerrar(metros, d.optDouble("segundos", 0.0)),
+            confirmarAntes = true,
+            executar = {
+                Pista.comando(context, "salvar") { r ->
+                    avisar(Corrida.resposta(Corrida.Acao.ENCERRAR, r?.optString("resultado")?.takeIf { it.isNotBlank() }, r?.optString("estado")))
+                }
+            }
+        )
     }
 
     // ---------- WhatsApp ----------
