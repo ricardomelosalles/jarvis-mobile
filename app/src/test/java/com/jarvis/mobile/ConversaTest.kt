@@ -50,6 +50,29 @@ class ConversaTest {
     }
 
     @Test
+    fun pedidoDeAtualizarComTodasAsFormas() {
+        val casos = listOf(
+            "atualizar" to true,
+            "Atualizar." to true,
+            "Jarvis, atualizar" to true,
+            "pode atualizar" to true,
+            "atualizar o app" to true,
+            "atualiza o Jarvis" to true,
+            "se atualizar" to true,
+            "atualização" to true,
+            "faz a atualização" to true,
+            "atualizar minha agenda" to false,
+            "atualiza o placar" to false,
+            "atualizar a planilha do trabalho" to false
+        )
+        val erros = casos.mapNotNull { (fala, esperado) ->
+            val obtido = Regras.pedeAtualizar(fala)
+            if (obtido == esperado) null else "  '$fala' -> $obtido (esperado: $esperado)"
+        }
+        assertEquals("Falhas:\n" + erros.joinToString("\n"), 0, erros.size)
+    }
+
+    @Test
     fun esperaDepoisDoSimSenhor() {
         assertEquals(4000L, Regras.esperaPorFalaMs(confirmando = false, viaFone = false))
         assertEquals(5000L, Regras.esperaPorFalaMs(confirmando = false, viaFone = true))
