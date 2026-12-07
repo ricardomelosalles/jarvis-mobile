@@ -12,6 +12,7 @@ import android.widget.Toast
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.TimeZone
 
 // O que o JARVIS responde e faz depois de um recurso extra
 data class ResultadoExtra(
@@ -23,7 +24,7 @@ data class ResultadoExtra(
 
 // Recursos novos ficam aqui, para não mexer no Assistente a cada etapa.
 // Hoje: mensagens do WhatsApp (ler e responder), a corrida no Pista (comandos e aviso de cada km),
-// a música e a previsão do tempo.
+// a música, a previsão do tempo e a agenda.
 // avisar = o JARVIS fala sozinho, sem ninguém chamar (devolve false se estiver ocupado)
 class Extras(private val context: Context, private val avisar: (String) -> Boolean) {
 
@@ -33,6 +34,7 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
     private var corrida: Corrida.Acao? = null
     private var musica: Musica.Pedido? = null
     private var tempo: Tempo.Pedido? = null
+    private var agenda: Agenda.Pedido? = null
     private var ofertaLeituraAte = 0L // depois de "Quer que eu leia?", um "sim" lê as mensagens
 
     // Este pedido é para os extras? (chamado antes de tratar)
@@ -46,6 +48,8 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
         if (musica != null) return true
         tempo = Tempo.entender(fala)
         if (tempo != null) return true
+        agenda = Agenda.entender(fala)
+        if (agenda != null) return true
         if (oferta && Regras.confirmacao(fala) == Regras.Resposta.SIM && Mensagens.entender(fala) == null) {
             pedido = Mensagens.Pedido.Ler(null)
             return true
@@ -68,6 +72,11 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
         tempo?.let { t ->
             tempo = null
             previsao(t, pronto)
+            return
+        }
+        agenda?.let { a ->
+            agenda = null
+            pronto(consultarAgenda(a))
             return
         }
         val p = pedido ?: return
@@ -310,6 +319,25 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
     private fun numeros(d: JSONObject, campo: String): List<Double> {
         val a = d.optJSONArray(campo) ?: return emptyList()
         return (0 until a.length()).map { a.optDouble(it, Double.NaN) }
+    }
+
+    // ---------- Agenda do celular ----------
+
+    private fun consultarAgenda(p: Agenda.Pedido): ResultadoExtra {
+        if (!Calendario.podeLer(context)) {
+            return ResultadoExtra(
+                "Para ler sua agenda, preciso da permissão de Agenda. Vou abrir as configurações do JARVIS: toque em Permissões, depois em Agenda, e permita.",
+                executar = { Calendario.abrirPermissoes(context) }
+            )
+        }
+        val agora = System.currentTimeMillis()
+        val fuso = TimeZone.getDefault()
+        val (de, ate) = Agenda.janela(p, agora, fuso)
+        return try {
+            ResultadoExtra(Agenda.frase(p, Calendario.eventos(context, de, ate), agora, fuso), continuar = true)
+        } catch (e: Exception) {
+            ResultadoExtra("Não consegui ler a agenda agora, senhor.")
+        }
     }
 
     // ---------- WhatsApp ----------
