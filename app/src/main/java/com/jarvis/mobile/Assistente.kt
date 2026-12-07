@@ -33,6 +33,7 @@ class Assistente(
     private val ptBR = Locale("pt", "BR")
     private val prefs = context.getSharedPreferences("jarvis", Context.MODE_PRIVATE)
     private val acoes = Acoes(context)
+    private val extras = Extras(context)
 
     private var modelo: Model? = null
     private var vigia: Escuta? = null
@@ -440,6 +441,12 @@ class Assistente(
             responder("Registro apagado, senhor.")
             return
         }
+        // Recursos extras (Extras.kt): mensagens do WhatsApp
+        if (extras.entende(fala)) {
+            aoMudarEstado(EstadoJarvis.EXECUTANDO)
+            extras.tratar(fala) { r -> if (!pausado) mostrarExtra(fala, r) }
+            return
+        }
         val local = comandoLocal(fala)
         if (local != null) {
             aoMudarEstado(EstadoJarvis.EXECUTANDO)
@@ -539,6 +546,16 @@ class Assistente(
         } else {
             acaoDepois = res.executar
             responder(res.fala)
+        }
+    }
+
+    private fun mostrarExtra(fala: String, r: ResultadoExtra) {
+        guardar(fala, r.fala)
+        if (r.confirmarAntes && r.executar != null) {
+            apresentar(fala, ResultadoAcao(r.fala, r.executar, confirmarAntes = true))
+        } else {
+            acaoDepois = r.executar
+            responder(r.fala, continuar = r.continuar && r.executar == null)
         }
     }
 
