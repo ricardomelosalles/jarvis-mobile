@@ -88,6 +88,16 @@
                 android:resource="@xml/acessibilidade" />
         </service>
 
+        <service
+            android:name=".LeitorNotificacoes"
+            android:label="JARVIS - ler mensagens"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name=".ResultadoAtualizacao"
             android:exported="false" />
