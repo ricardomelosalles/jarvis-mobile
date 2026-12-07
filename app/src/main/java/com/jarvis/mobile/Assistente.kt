@@ -384,7 +384,7 @@ class Assistente(
         val detalhe = c.motivo + (c.nota?.let { String.format(ptBR, ": voz %.2f, exigência %.2f", it, perfilVoz?.limite ?: 0.0) } ?: "")
         val agora = System.currentTimeMillis()
         if (!ocupado && agora - ultimaRecusa > 30_000L && avisar("Desculpe, não reconheci a voz. Só atendo o Ricardo.")) {
-            ultimaRecusa = agora
+                        ultimaRecusa = agora
             aoMostrar("$ultimoTexto\n($detalhe)")
         } else if (!ocupado) {
             aoMostrar("Ouvi \"Jarvis\", mas não reconheci a voz ($detalhe).")
@@ -401,7 +401,9 @@ class Assistente(
 
     // Cada escuta do comando tem um número: avisos atrasados de uma escuta antiga são ignorados
     private var escutaAtual = 0
-    private var guardaSilencio: Runnable? = null    private fun ouvirComando(continuacao: Boolean = false) {
+    private var guardaSilencio: Runnable? = null
+
+    private fun ouvirComando(continuacao: Boolean = false) {
         if (pausado) return
         emContinuacao = continuacao
         aoMudarEstado(EstadoJarvis.OUVINDO)
@@ -752,7 +754,7 @@ class Assistente(
                 "Certo, voltei para a voz do celular."
             }
             Regras.pedeTrocarVoz(fala) -> proximaVoz()
-            Regras.pedeEsquecerConversa(fala) -> {
+                        Regras.pedeEsquecerConversa(fala) -> {
                 historico.clear()
                 "Pronto, senhor. Começamos uma conversa nova."
             }
@@ -793,7 +795,9 @@ class Assistente(
             return true
         }
         return false
-    }    private fun aquecerVoz() {
+    }
+
+    private fun aquecerVoz() {
         val v = vozPremium() ?: return
         VozPremium.aquecer(context, v, FRASES_FIXAS)
     }
