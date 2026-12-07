@@ -89,7 +89,8 @@ class Assistente(
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) { main.post { falaComecou(id) } }
             override fun onDone(id: String?) { main.post { concluirFala(id) } }
-            override fun onError(id: String?) { main.post { concluirFala(id) } }
+            override fun onError(id: String?) { main.post { erroNaFala(id) } }
+            override fun onError(id: String?, errorCode: Int) { main.post { erroNaFala(id) } }
         })
         aquecerVoz()
 
@@ -640,9 +641,25 @@ class Assistente(
 
     // Nome curto da voz premium escolhida, ou null para usar a voz do celular
     private fun vozPremium(): String? {
-        if (VozPremium.indisponivel) return null
+        if (premiumFora()) return null
         val v = prefs.getString("voz_premium", VozPremium.vozes.first()) ?: return null
         return v.takeIf { it in VozPremium.vozes }
+    }
+
+    // A voz premium (Google Cloud) não está ligada no servidor: lembra por 24 h, para não
+    // tentar de novo a cada vez que o JARVIS liga (isso atrasava a primeira fala)
+    private fun premiumFora(): Boolean {
+        val agora = System.currentTimeMillis()
+        if (VozPremium.indisponivel) {
+            prefs.edit().putLong("premium_fora_desde", agora).apply()
+            return true
+        }
+        val desde = prefs.getLong("premium_fora_desde", 0L)
+        if (desde > 0L && agora - desde < 24 * 3_600_000L) {
+            VozPremium.indisponivel = true
+            return true
+        }
+        return false
     }
 
     private fun aquecerVoz() {
@@ -671,12 +688,51 @@ class Assistente(
             concluirFala(id)
             return
         }
+        escolherVozDaFala(rapida = id.startsWith(ID_CHAMADA))
         tts?.speak(texto, TextToSpeech.QUEUE_FLUSH, null, id)
         // Garantia: se o aviso de "terminei de falar" não chegar, segue mesmo assim.
         // A conta é refeita quando a fala realmente começa (no fone ela demora a começar),
         // para nunca cortar uma resposta longa no meio.
         textoFalando = texto
         armarGuarda(id, Regras.duracaoFalaMs(texto, velocidade()) + (if (viaFone) 4000L else 2000L))
+    }
+
+    // ---------- Voz do celular mais natural ----------
+    // As vozes "precisa de internet" do Google soam bem mais humanas que as offline. Para não ficar mudo
+    // nem lento: o "Sim, senhor?" usa a versão offline da mesma voz (sai na hora) e, se a internet
+    // falhar no meio de uma resposta, ela é repetida na versão offline.
+
+    private var vozPreferida: android.speech.tts.Voice? = null
+    private var tentouOffline: String? = null
+
+    private fun gemea(v: android.speech.tts.Voice, offline: Boolean): android.speech.tts.Voice? {
+        val nome = if (offline) v.name.replace("-network", "-local") else v.name.replace("-local", "-network")
+        if (nome == v.name) return null
+        return try { tts?.voices?.firstOrNull { it.name == nome } } catch (e: Exception) { null }
+    }
+
+    private fun escolherVozDaFala(rapida: Boolean) {
+        val t = tts ?: return
+        val preferida = vozPreferida ?: return
+        val alvo = if (rapida && preferida.isNetworkConnectionRequired) gemea(preferida, true) ?: preferida else preferida
+        try { if (t.voice?.name != alvo.name) t.voice = alvo } catch (e: Exception) {}
+    }
+
+    // A voz da internet falhou (sem rede ou rede lenta): repete a mesma frase na voz offline
+    private fun erroNaFala(id: String?) {
+        val t = tts
+        val atual = try { t?.voice } catch (e: Exception) { null }
+        if (t != null && id != null && falaPendente == id && tentouOffline != id && atual?.isNetworkConnectionRequired == true) {
+            val offline = gemea(atual, true)
+            if (offline != null) {
+                tentouOffline = id
+                t.voice = offline
+                t.speak(textoFalando, TextToSpeech.QUEUE_FLUSH, null, id)
+                armarGuarda(id, Regras.duracaoFalaMs(textoFalando, velocidade()) + 2000L)
+                return
+            }
+        }
+        concluirFala(id)
     }
 
     private var guardaFala: Runnable? = null
@@ -810,7 +866,8 @@ class Assistente(
             }
     }
 
-    fun vozAtual(): String? = try { tts?.voice?.name } catch (e: Exception) { null }
+    // A voz escolhida (não a versão offline usada só no "Sim, senhor?")
+    fun vozAtual(): String? = vozPreferida?.name ?: try { tts?.voice?.name } catch (e: Exception) { null }
     fun tom(): Float = prefs.getFloat("tom", 0.8f)
     fun velocidade(): Float = prefs.getFloat("velocidade", 0.95f)
 
@@ -837,7 +894,7 @@ class Assistente(
 
     // "Muda a voz": passa pelas vozes premium e, no fim, pela voz do celular
     private fun proximaVoz(): String {
-        if (VozPremium.indisponivel) return proximaVozDoCelular()
+        if (premiumFora()) return proximaVozDoCelular()
         val ordem = VozPremium.vozes + ""
         val atual = prefs.getString("voz_premium", VozPremium.vozes.first()) ?: ""
         val i = ordem.indexOf(atual).let { if (it < 0) 0 else it }
@@ -864,18 +921,20 @@ class Assistente(
         val salva = prefs.getString("voz", null)
         val voz = try { t.voices?.firstOrNull { it.name == salva } } catch (e: Exception) { null }
         if (voz != null) t.voice = voz else escolherVozMasculina()
+        vozPreferida = try { t.voice } catch (e: Exception) { null }
         t.setPitch(tom())
         t.setSpeechRate(velocidade())
     }
 
+    // Sem voz escolhida: voz masculina brasileira, de preferência a da internet (mais natural)
     private fun escolherVozMasculina() {
         val vozes = try { tts?.voices } catch (e: Exception) { null } ?: return
-        val brasileiras = vozes.filter {
-            it.locale.language == "pt" && it.locale.country == "BR" && !it.isNetworkConnectionRequired
-        }
-        val masculina = brasileiras.firstOrNull { it.name.contains("ptd") }
-            ?: brasileiras.firstOrNull { it.name.contains("male", ignoreCase = true) && !it.name.contains("female", ignoreCase = true) }
-        masculina?.let { tts?.voice = it }
+        val brasileiras = vozes.filter { it.locale.language == "pt" && it.locale.country == "BR" }
+        fun masculina(v: android.speech.tts.Voice) = v.name.contains("ptd") ||
+            (v.name.contains("male", ignoreCase = true) && !v.name.contains("female", ignoreCase = true))
+        val escolhida = brasileiras.firstOrNull { masculina(it) && it.isNetworkConnectionRequired }
+            ?: brasileiras.firstOrNull { masculina(it) }
+        escolhida?.let { tts?.voice = it }
     }
 
     companion object {
