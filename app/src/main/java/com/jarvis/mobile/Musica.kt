@@ -13,6 +13,7 @@ object Musica {
         object Diminuir : Pedido()
         data class Volume(val porcento: Int) : Pedido()   // 0 a 100
         data class Buscar(val oQue: String) : Pedido()     // "toca Legião Urbana"
+        data class TocarNoApp(val app: String) : Pedido()  // "toca música no XPlayer": abre o app e dá play
     }
 
     private const val SOM = "(?:(?:a|o|essa|esse|uma|um) )?(?:musica|som|spotify|youtube|radio|cancao|playlist)"
@@ -37,6 +38,13 @@ object Musica {
         "$INI(?:(?:toca|tocar|toque) (?:(?:a |uma )?(?:musica|cancao) )?|(?:bota|poe|coloca|botar|por|colocar) (?:a |uma )?(?:musica|cancao) )(?:(?:de|do|da|dos|das) )?(.+)$"
     )
 
+    // "toca música no XPlayer", "coloca uma música no XPlayer", "abre o XPlayer e toca"
+    private val noApp = Regex(
+        "$INI(?:(?:toca|tocar|toque|bota|poe|coloca)(?: (?:a |uma |o )?(?:musica|som|cancao|playlist))? (?:no|na|pelo|pela) ([a-z0-9]+(?: [a-z0-9]+)?)" +
+            "|(?:abre|abra|abrir) (?:o |a )?([a-z0-9]+(?: [a-z0-9]+)?) e (?:toca|toque|tocar|da play|coloca (?:uma )?musica)(?: (?:a |uma )?musica)?)$FIM"
+    )
+    private val naoApp = setOf("alarme", "despertador", "telefone", "celular", "fone", "carro", "radio do carro")
+
     // Palavras que, sozinhas depois de "toca", não são nome de música
     private val naoBusca = setOf("musica", "a musica", "uma musica", "som", "o som", "alguma coisa", "algo")
 
@@ -50,6 +58,10 @@ object Musica {
                 // "volume 7" = escala de 0 a 10; "volume 70" = por cento
                 return Pedido.Volume(if (v <= 10 && !n.contains("por cento")) v * 10 else v.coerceIn(0, 100))
             }
+        }
+        noApp.matchEntire(f)?.let { m ->
+            val app = m.groupValues[1].ifBlank { m.groupValues[2] }.trim()
+            if (app.isNotBlank() && app !in naoApp) return Pedido.TocarNoApp(app)
         }
         return when {
             pausar.matches(f) -> Pedido.Pausar
@@ -71,7 +83,7 @@ object Musica {
         val alvo = m.groupValues[1].trim()
         if (alvo in naoBusca || alvo.isBlank()) return null
         // Coisas que não são música: "toca o alarme", "toca o telefone"
-        if (Regex("^(?:o |a |um |uma )?(?:alarme|despertador|telefone|celular|campainha|sino|timer)\\b").containsMatchIn(alvo)) return null
+        if (Regex("^(?:o |a |um |uma |no |na )?(?:alarme|despertador|telefone|celular|campainha|sino|timer|fone|carro)\\b").containsMatchIn(alvo)) return null
         val original = fala.trim().trimEnd('.', '!', '?')
         val palavras = alvo.split(" ").size
         val pedaco = original.split(Regex("\\s+")).takeLast(palavras).joinToString(" ")
@@ -94,6 +106,7 @@ object Musica {
         is Pedido.Proxima -> "Próxima música."
         is Pedido.Anterior -> "Música anterior."
         is Pedido.Buscar -> "Procurando ${p.oQue}."
+        is Pedido.TocarNoApp -> "Abrindo o ${p.app} e tocando."
         is Pedido.Aumentar, is Pedido.Diminuir, is Pedido.Volume ->
             if (volumeFinal == 100) "Volume no máximo, senhor."
             else if (volumeFinal == 0) "Volume zerado, senhor."
