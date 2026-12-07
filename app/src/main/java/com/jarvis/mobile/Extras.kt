@@ -10,6 +10,8 @@ import android.provider.MediaStore
 import android.view.KeyEvent
 import android.widget.Toast
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 // O que o JARVIS responde e faz depois de um recurso extra
 data class ResultadoExtra(
@@ -20,7 +22,8 @@ data class ResultadoExtra(
 )
 
 // Recursos novos ficam aqui, para não mexer no Assistente a cada etapa.
-// Hoje: mensagens do WhatsApp (ler e responder), a corrida no Pista (comandos e aviso de cada km) e a música.
+// Hoje: mensagens do WhatsApp (ler e responder), a corrida no Pista (comandos e aviso de cada km),
+// a música e a previsão do tempo.
 // avisar = o JARVIS fala sozinho, sem ninguém chamar (devolve false se estiver ocupado)
 class Extras(private val context: Context, private val avisar: (String) -> Boolean) {
 
@@ -29,6 +32,7 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
     private var pedido: Mensagens.Pedido? = null
     private var corrida: Corrida.Acao? = null
     private var musica: Musica.Pedido? = null
+    private var tempo: Tempo.Pedido? = null
     private var ofertaLeituraAte = 0L // depois de "Quer que eu leia?", um "sim" lê as mensagens
 
     // Este pedido é para os extras? (chamado antes de tratar)
@@ -40,6 +44,8 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
         if (corrida != null) return true
         musica = Musica.entender(fala)
         if (musica != null) return true
+        tempo = Tempo.entender(fala)
+        if (tempo != null) return true
         if (oferta && Regras.confirmacao(fala) == Regras.Resposta.SIM && Mensagens.entender(fala) == null) {
             pedido = Mensagens.Pedido.Ler(null)
             return true
@@ -57,6 +63,11 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
         musica?.let { m ->
             musica = null
             pronto(controlarMusica(m))
+            return
+        }
+        tempo?.let { t ->
+            tempo = null
+            previsao(t, pronto)
             return
         }
         val p = pedido ?: return
@@ -239,6 +250,66 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
                 avisar("Não encontrei um app de música que aceite busca por voz, senhor.")
             }
         })
+    }
+
+    // ---------- Previsão do tempo (Open-Meteo, sem chave) ----------
+
+    private fun previsao(p: Tempo.Pedido, pronto: (ResultadoExtra) -> Unit) {
+        Thread {
+            val texto = try {
+                var lat = Tempo.LAT_PADRAO
+                var lon = Tempo.LON_PADRAO
+                var lugar = Tempo.CIDADE_PADRAO
+                var achou = true
+                if (p.cidade != null) {
+                    val r = JSONObject(baixar(Tempo.urlCidade(p.cidade))).optJSONArray("results")
+                    val lista = (0 until (r?.length() ?: 0)).mapNotNull { r?.optJSONObject(it) }
+                    // Prefere a cidade do Brasil ("Natal" também existe em outros países)
+                    val c = lista.firstOrNull { it.optString("country_code") == "BR" } ?: lista.firstOrNull()
+                    if (c == null) achou = false
+                    else {
+                        lat = c.optDouble("latitude", lat)
+                        lon = c.optDouble("longitude", lon)
+                        lugar = c.optString("name", p.cidade)
+                    }
+                }
+                if (!achou) "Não encontrei a cidade ${p.cidade}, senhor."
+                else {
+                    val j = JSONObject(baixar(Tempo.urlPrevisao(lat, lon)))
+                    val agora = j.optJSONObject("current")
+                    val d = j.optJSONObject("daily") ?: throw IllegalStateException("sem previsão")
+                    Tempo.frase(p, Tempo.Previsao(
+                        lugar,
+                        agora?.optDouble("temperature_2m", Double.NaN)?.takeIf { !it.isNaN() },
+                        agora?.optInt("weather_code", -1)?.takeIf { it >= 0 },
+                        numeros(d, "temperature_2m_max"),
+                        numeros(d, "temperature_2m_min"),
+                        numeros(d, "precipitation_probability_max").map { if (it.isNaN()) -1 else Math.round(it).toInt() },
+                        numeros(d, "weather_code").map { if (it.isNaN()) -1 else it.toInt() }
+                    ))
+                }
+            } catch (e: Exception) {
+                "Não consegui ver a previsão do tempo agora, senhor. Confira a internet."
+            }
+            main.post { pronto(ResultadoExtra(texto, continuar = true)) }
+        }.start()
+    }
+
+    private fun baixar(endereco: String): String {
+        val con = URL(endereco).openConnection() as HttpURLConnection
+        con.connectTimeout = 8000
+        con.readTimeout = 8000
+        try {
+            if (con.responseCode != 200) throw IllegalStateException("HTTP ${con.responseCode}")
+            return con.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            con.disconnect()
+        }
+    }
+
+    private fun numeros(d: JSONObject, campo: String): List<Double> {
+        val a = d.optJSONArray(campo) ?: return emptyList()
+        return (0 until a.length()).map { a.optDouble(it, Double.NaN) }
     }
 
     // ---------- WhatsApp ----------
