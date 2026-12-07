@@ -15,8 +15,31 @@ object Pista {
     private const val PEDIDO = "com.pista.corrida.JARVIS_STATUS"
     private const val RESPOSTA = "com.jarvis.mobile.PISTA_STATUS"
 
-    fun consultar(context: Context, aoTerminar: (JSONObject?) -> Unit) {
+    private const val COMANDO = "com.pista.corrida.JARVIS_COMANDO"
+
+    fun consultar(context: Context, aoTerminar: (JSONObject?) -> Unit) =
+        pedir(context, Intent(PEDIDO).setPackage(PACOTE), 5000L, aoTerminar)
+
+    // "iniciar", "pausar", "continuar" ou "salvar". A resposta traz o "resultado" e o estado da corrida.
+    fun comando(context: Context, acao: String, aoTerminar: (JSONObject?) -> Unit) =
+        pedir(context, Intent(COMANDO).setPackage(PACOTE).putExtra("acao", acao), 5000L, aoTerminar)
+
+    // Traz o Pista para a tela (o GPS só pode começar com ele aberto)
+    fun abrir(context: Context): Boolean {
+        val intent = context.packageManager.getLaunchIntentForPackage(PACOTE) ?: return false
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        return try { context.startActivity(intent); true } catch (e: Exception) { false }
+    }
+
+    private var contador = 0
+
+    // Cada pedido leva um número e o Pista devolve o mesmo número: a resposta de um não vai para o outro
+    // (o JARVIS consulta a corrida a cada 10 s e pode estar mandando um comando ao mesmo tempo)
+    private fun pedir(context: Context, pedido: Intent, esperaMs: Long, aoTerminar: (JSONObject?) -> Unit) {
         val main = Handler(Looper.getMainLooper())
+        val id = "j" + (++contador) + "_" + System.currentTimeMillis()
+        pedido.putExtra("id", id)
+        val ehConsulta = pedido.action == PEDIDO
         var respondido = false
         lateinit var receptor: BroadcastReceiver
         val fim: (JSONObject?) -> Unit = { dados ->
@@ -28,6 +51,9 @@ object Pista {
         }
         receptor = object : BroadcastReceiver() {
             override fun onReceive(c: Context?, i: Intent?) {
+                val deQuem = i?.getStringExtra("id")
+                // Pista antigo não devolve o número: só serve para consulta
+                if (deQuem != id && !(deQuem == null && ehConsulta)) return
                 val texto = i?.getStringExtra("dados")
                 val json = try {
                     if (texto.isNullOrBlank() || texto == "null") null else JSONObject(texto)
@@ -36,9 +62,9 @@ object Pista {
             }
         }
         ContextCompat.registerReceiver(context, receptor, IntentFilter(RESPOSTA), ContextCompat.RECEIVER_EXPORTED)
-        context.sendBroadcast(Intent(PEDIDO).setPackage(PACOTE))
-        // Durante a corrida o Pista fica em segundo plano e pode demorar um pouco: espera até 5 segundos
-        main.postDelayed({ fim(null) }, 5000L)
+        context.sendBroadcast(pedido)
+        // Durante a corrida o Pista fica em segundo plano e pode demorar um pouco
+        main.postDelayed({ fim(null) }, esperaMs)
     }
 
     // Usa as mesmas contas e arredondamentos da tela do Pista (Regras.resumoPista)
