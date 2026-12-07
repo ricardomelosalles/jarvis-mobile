@@ -42,6 +42,11 @@ class MusicaTest {
             "toca Legião Urbana" to Pedido.Buscar("Legião Urbana"),
             "toca música do Zé Ramalho" to Pedido.Buscar("Zé Ramalho"),
             "coloca uma música da Ivete Sangalo" to Pedido.Buscar("Ivete Sangalo"),
+            "toca música no XPlayer" to Pedido.TocarNoApp("xplayer"),
+            "Jarvis, coloca uma música no XPlayer" to Pedido.TocarNoApp("xplayer"),
+            "toca no Spotify" to Pedido.TocarNoApp("spotify"),
+            "abre o XPlayer e toca música" to Pedido.TocarNoApp("xplayer"),
+            "abre o xplayer e toca" to Pedido.TocarNoApp("xplayer"),
             // Não são deste recurso
             "coloca um timer de 5 minutos" to null,
             "toca o alarme" to null,
@@ -82,5 +87,8 @@ class MusicaTest {
         assertEquals("Volume em 53 por cento.", Musica.resposta(Pedido.Aumentar, 53))
         assertEquals("Volume no máximo, senhor.", Musica.resposta(Pedido.Volume(100), 100))
         assertEquals("Procurando Legião Urbana.", Musica.resposta(Pedido.Buscar("Legião Urbana")))
+        // "abre o XPlayer" sozinho continua abrindo o app (não dá play)
+        assertEquals(null, Musica.entender("abre o XPlayer"))
+        assertEquals(null, Musica.entender("toca no alarme"))
     }
 }
