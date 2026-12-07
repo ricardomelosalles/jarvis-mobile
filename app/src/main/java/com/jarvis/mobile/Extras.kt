@@ -247,6 +247,7 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
                 }
             }
         }
+        is Musica.Pedido.TocarNoApp -> tocarNoApp(p.app)
         is Musica.Pedido.Buscar -> ResultadoExtra(Musica.resposta(p), executar = {
             // Pede ao app de música do celular (YouTube Music, Spotify...) para procurar e tocar
             val busca = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
@@ -258,6 +259,34 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
             } catch (e: Exception) {
                 avisar("Não encontrei um app de música que aceite busca por voz, senhor.")
             }
+        })
+    }
+
+    // Abre o app de música pelo nome (ex.: XPlayer) e dá play. Se não começar a tocar, tenta mais uma vez.
+    private fun tocarNoApp(nome: String): ResultadoExtra {
+        val pm = context.packageManager
+        val alvo = Regras.normalizar(nome).replace(" ", "")
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+        val achado = apps.map { it.loadLabel(pm).toString() to it.activityInfo.packageName }
+            .map { (rotulo, pacote) -> Triple(rotulo, pacote, Regras.normalizar(rotulo).replace(" ", "")) }
+            .sortedBy { (_, _, r) -> if (r == alvo) 0 else if (r.startsWith(alvo)) 1 else if (r.contains(alvo)) 2 else 3 }
+            .firstOrNull { (_, _, r) -> r.contains(alvo) || (alvo.contains(r) && r.length >= 4) }
+            ?: return ResultadoExtra("Não encontrei o app $nome neste celular, senhor.")
+        val abrir = pm.getLaunchIntentForPackage(achado.second)
+            ?: return ResultadoExtra("Não consegui abrir o ${achado.first}, senhor.")
+        return ResultadoExtra("Abrindo o ${achado.first} e tocando.", executar = {
+            try {
+                context.startActivity(abrir.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) {
+                avisar("Não consegui abrir o ${achado.first}, senhor.")
+                return@ResultadoExtra
+            }
+            main.postDelayed({
+                if (audio?.isMusicActive != true) tecla(KeyEvent.KEYCODE_MEDIA_PLAY)
+                main.postDelayed({
+                    if (audio?.isMusicActive != true) tecla(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                }, 2500L)
+            }, 2500L)
         })
     }
 
