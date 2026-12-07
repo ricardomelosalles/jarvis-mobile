@@ -15,6 +15,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import org.json.JSONObject
 import org.vosk.Model
+import org.vosk.SpeakerModel
 import org.vosk.android.StorageService
 import java.io.File
 import java.text.SimpleDateFormat
@@ -77,6 +78,12 @@ class Assistente(
     private var acordouPorVoz = false
     private var primeiraEscuta = false
 
+    // Só a voz do Ricardo: modelo da "impressão da voz", perfil cadastrado e cadastro em andamento
+    @Volatile private var modeloVoz: SpeakerModel? = null
+    @Volatile private var perfilVoz: MinhaVoz.Perfil? = MinhaVoz.ler(prefs.getString("voz_perfil", null))
+    @Volatile private var cadastro: MutableList<DoubleArray>? = null
+    private var ultimaRecusa = 0L
+
     fun iniciar() {
         Registro.iniciar(context.filesDir)
         tts = TextToSpeech(context) { status ->
@@ -98,9 +105,23 @@ class Assistente(
         aoMostrar("Preparando a palavra \"Jarvis\"...")
         StorageService.unpack(context, "model-en-us", "model",
             { m ->
-                modelo = m
-                aoMostrar("")
-                ouvirPalavra()
+                // Modelo da "impressão da voz" (só a voz do Ricardo). Se falhar, segue sem ele.
+                Thread {
+                    val v = try {
+                        SpeakerModel(StorageService.sync(context, "model-spk", "model-spk"))
+                    } catch (e: Throwable) {
+                        null
+                    }
+                    main.post {
+                        modeloVoz = v
+                        modelo = m
+                        aoMostrar(
+                            if (v == null && perfilVoz != null && vozLigada()) "Não consegui carregar o reconhecimento da sua voz: por enquanto atendo qualquer voz."
+                            else ""
+                        )
+                        ouvirPalavra()
+                    }
+                }.start()
             },
             { e -> aoMostrar("Erro ao preparar o \"Jarvis\": ${e.message}") }
         )
@@ -118,6 +139,11 @@ class Assistente(
         }
         // Durante a gravação de um áudio, tocar na barra (ou no fone) termina a gravação
         if (Gravador.finalizar()) return
+        // Durante o cadastro da voz, tocar na barra cancela o cadastro
+        if (cadastro != null) {
+            cancelarCadastro()
+            return
+        }
         // Enquanto ele fala, tocar na barra (ou no fone) interrompe a fala
         if (ocupado) {
             interromper()
@@ -219,6 +245,7 @@ class Assistente(
         lateinit var esta: Escuta
         esta = Escuta(
             m,
+            modeloVoz,
             aoOuvir = { json, volume -> verificar(json, volume, esta) },
             aoErro = { erro -> main.post { if (vigia === esta) aoMostrar("Erro no microfone: $erro") } }
         )
@@ -240,10 +267,30 @@ class Assistente(
         }
         val musica = context.getSystemService(AudioManager::class.java)?.isMusicActive == true
         val decisao = Regras.decidirJarvis(obj.optString("text"), palavras, musica, volume)
-        if (palavras.any { it.palavra == "jarvis" }) {
-            Registro.anotar(Registro.linhaJarvis(System.currentTimeMillis(), decisao.acordar, decisao.motivo, palavras, obj.optString("text"), musica))
+        val temJarvis = palavras.any { it.palavra == "jarvis" }
+        // Impressão da voz desta frase (só vem com o modelo de voz carregado)
+        val vetor = obj.optJSONArray("spk")?.let { a -> DoubleArray(a.length()) { a.optDouble(it, 0.0) } }
+        val quadros = obj.optInt("spk_frames", 0)
+        val linha = if (temJarvis) Registro.linhaJarvis(System.currentTimeMillis(), decisao.acordar, decisao.motivo, palavras, obj.optString("text"), musica) else ""
+
+        // Cadastro da voz em andamento: junta as amostras em vez de acordar
+        if (cadastro != null) {
+            if (temJarvis) {
+                Registro.anotar("$linha | cadastro da voz")
+                main.post { if (vigia === esta) amostraVoz(decisao, vetor, quadros) }
+            }
+            return
         }
-        if (decisao.acordar) {
+
+        val perfil = if (modeloVoz != null && vozLigada()) perfilVoz else null
+        val conferencia = if (decisao.acordar) MinhaVoz.conferir(perfil, vetor, quadros) else null
+        if (temJarvis) {
+            val voz = conferencia?.let { c -> MinhaVoz.textoRegistro(c, perfil) + (if (c.aceita) "" else " | RECUSADO: ${c.motivo}") } ?: ""
+            Registro.anotar(linha + voz)
+        }
+        if (conferencia != null && !conferencia.aceita) {
+            main.post { if (vigia === esta) recusarVoz(conferencia) }
+        } else if (decisao.acordar) {
             main.post {
                 if (vigia === esta) {
                     acordar()
@@ -253,6 +300,94 @@ class Assistente(
         } else if (decisao.motivo != null) {
             // Mostra por que ignorou, para ajustar se ele estiver recusando o seu "Jarvis"
             main.post { if (vigia === esta && !ocupado) aoMostrar("Ouvi \"Jarvis\", mas ignorei (${decisao.motivo}).") }
+        }
+    }
+
+    // ---------- Só a voz do Ricardo ----------
+
+    fun vozLigada(): Boolean = prefs.getBoolean("voz_ligada", false)
+    fun vozCadastrada(): Boolean = perfilVoz != null
+    fun exigenciaVoz(): Float = (perfilVoz?.limite ?: 0.5).toFloat()
+
+    fun ligarVoz(ligar: Boolean) {
+        prefs.edit().putBoolean("voz_ligada", ligar && perfilVoz != null).apply()
+    }
+
+    fun ajustarExigencia(valor: Float) {
+        val p = perfilVoz ?: return
+        val novo = MinhaVoz.comLimite(p, valor.toDouble())
+        perfilVoz = novo
+        prefs.edit().putString("voz_perfil", MinhaVoz.salvar(novo)).apply()
+    }
+
+    fun apagarVoz() {
+        cadastro = null
+        perfilVoz = null
+        prefs.edit().remove("voz_perfil").putBoolean("voz_ligada", false).apply()
+        Registro.anotar(Registro.linhaEvento(System.currentTimeMillis(), "cadastro da voz apagado"))
+    }
+
+    // Começa o cadastro: o Ricardo diz "Jarvis" 8 vezes. Devolve o motivo se não der para começar.
+    fun cadastrarVoz(): String? {
+        if (modeloVoz == null) return "O reconhecimento de voz ainda não carregou. Tente de novo em alguns segundos."
+        if (pausado) return "O JARVIS está pausado. Toque na barra para retomar."
+        val lista = mutableListOf<DoubleArray>()
+        cadastro = lista
+        if (!ocupado) ouvirPalavra()
+        aoMostrar("Cadastro da voz: diga \"Jarvis\" ${MinhaVoz.AMOSTRAS} vezes, com uma pausa de 2 segundos entre elas (0 de ${MinhaVoz.AMOSTRAS}). Toque na barra para cancelar.")
+        // Se ficar pela metade, cancela sozinho depois de 2 minutos (senão o "Jarvis" não acordaria mais)
+        main.postDelayed({
+            if (cadastro === lista) {
+                cadastro = null
+                aoMostrar("Cadastro da voz cancelado: passou o tempo. Tente de novo pela tela Voz.")
+            }
+        }, 120_000L)
+        return null
+    }
+
+    fun cancelarCadastro() {
+        if (cadastro == null) return
+        cadastro = null
+        aoMostrar("Cadastro da voz cancelado.")
+    }
+
+    private fun amostraVoz(d: Regras.DecisaoJarvis, vetor: DoubleArray?, quadros: Int) {
+        val lista = cadastro ?: return
+        val valeu = d.acordar && vetor != null && vetor.isNotEmpty() && quadros >= MinhaVoz.QUADROS_MIN
+        if (valeu) lista.add(vetor!!)
+        val n = lista.size
+        val total = MinhaVoz.AMOSTRAS
+        if (n < total) {
+            aoMostrar(
+                if (valeu) "Cadastro da voz: $n de $total. Diga \"Jarvis\" de novo."
+                else "Cadastro da voz: essa não valeu (${d.motivo ?: "não consegui ler a voz"}). Diga \"Jarvis\" de novo ($n de $total)."
+            )
+            return
+        }
+        cadastro = null
+        val p = MinhaVoz.criarPerfil(lista)
+        if (p == null) {
+            aoMostrar("Não consegui montar o cadastro da voz. Tente de novo.")
+            return
+        }
+        perfilVoz = p
+        prefs.edit().putString("voz_perfil", MinhaVoz.salvar(p)).putBoolean("voz_ligada", true).apply()
+        Registro.anotar(Registro.linhaEvento(System.currentTimeMillis(), String.format(ptBR, "voz cadastrada (exigência %.2f)", p.limite)))
+        if (!avisar("Pronto, senhor. Sua voz está cadastrada. A partir de agora, só atendo o senhor.")) {
+            aoMostrar("Voz cadastrada. A partir de agora, só atendo o senhor.")
+        }
+    }
+
+    // Outra voz disse "Jarvis": recusa falando, no máximo uma vez a cada 30 s
+    // (uma TV ou outra pessoa repetindo "Jarvis" não fica recebendo resposta sem parar)
+    private fun recusarVoz(c: MinhaVoz.Conferencia) {
+        val detalhe = c.motivo + (c.nota?.let { String.format(ptBR, ": voz %.2f, exigência %.2f", it, perfilVoz?.limite ?: 0.0) } ?: "")
+        val agora = System.currentTimeMillis()
+        if (!ocupado && agora - ultimaRecusa > 30_000L && avisar("Desculpe, não reconheci a voz. Só atendo o Ricardo.")) {
+            ultimaRecusa = agora
+            aoMostrar("$ultimoTexto\n($detalhe)")
+        } else if (!ocupado) {
+            aoMostrar("Ouvi \"Jarvis\", mas não reconheci a voz ($detalhe).")
         }
     }
 
@@ -266,9 +401,7 @@ class Assistente(
 
     // Cada escuta do comando tem um número: avisos atrasados de uma escuta antiga são ignorados
     private var escutaAtual = 0
-    private var guardaSilencio: Runnable? = null
-
-    private fun ouvirComando(continuacao: Boolean = false) {
+    private var guardaSilencio: Runnable? = null    private fun ouvirComando(continuacao: Boolean = false) {
         if (pausado) return
         emContinuacao = continuacao
         aoMudarEstado(EstadoJarvis.OUVINDO)
@@ -660,9 +793,7 @@ class Assistente(
             return true
         }
         return false
-    }
-
-    private fun aquecerVoz() {
+    }    private fun aquecerVoz() {
         val v = vozPremium() ?: return
         VozPremium.aquecer(context, v, FRASES_FIXAS)
     }
@@ -963,3 +1094,4 @@ class Assistente(
         )
     }
 }
+    
