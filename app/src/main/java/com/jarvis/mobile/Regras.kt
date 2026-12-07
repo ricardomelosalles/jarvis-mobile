@@ -424,9 +424,18 @@ object Regras {
         private var soma = 0.0
         private var amostras = 0
 
+        // Filtro passa-alta de 300 Hz: tira o ronco do ventilador e o vento batendo no microfone,
+        // que antes pareciam "alguém falando" e faziam o JARVIS ignorar o "Jarvis"
+        private var x1 = 0.0
+        private var x2 = 0.0
+        private var y1 = 0.0
+        private var y2 = 0.0
+
         fun adicionar(som: ShortArray, n: Int) {
             for (i in 0 until n) {
-                val v = som[i].toDouble()
+                val x = som[i].toDouble()
+                val v = HP_B0 * x + HP_B1 * x1 + HP_B2 * x2 - HP_A1 * y1 - HP_A2 * y2
+                x2 = x1; x1 = x; y2 = y1; y1 = v
                 soma += v * v
                 if (++amostras == AMOSTRAS_POR_QUADRO) {
                     adicionarQuadro(Math.sqrt(soma / AMOSTRAS_POR_QUADRO))
@@ -448,18 +457,24 @@ object Regras {
             return (i0 until i1).map { quadros[(it % capacidade).toInt()] }
         }
 
+        // Volume médio entre de e ate (segundos)
+        fun media(de: Double, ate: Double): Double = trecho(de, ate).let { if (it.isEmpty()) 0.0 else it.average() }
+
         // null = silêncio antes e depois do "Jarvis"; senão, explica o que ouviu em volta
         fun falaPerto(inicio: Double, fim: Double): String? {
             val historico = trecho(inicio - 3.0, inicio)
             val piso = if (historico.size >= 10) percentil(historico, 15.0)
                 else percentil(trecho(0.0, fim).ifEmpty { listOf(0.0) }, 10.0)
-            val limite = piso * 2.5 + 150.0
+            var limite = piso * 2.5 + 150.0
+            // Ventilador que gira (chega mais forte e mais fraco): usa também o ruído do último 1,5 s
+            val recente = trecho(inicio - 1.5, inicio - 0.08)
+            if (recente.size >= 10) limite = maxOf(limite, percentil(recente, 15.0) * 2.5 + 150.0)
             fun falando(t: List<Double>) = if (t.isEmpty()) 0.0 else t.count { it > limite }.toDouble() / t.size
             val antes = falando(trecho(maxOf(0.0, inicio - 0.43), maxOf(0.0, inicio - 0.08)))
             val depois = falando(trecho(fim + 0.08, fim + 0.33))
             return when {
-                antes > 0.25 -> "tinha alguém falando logo antes"
-                depois > 0.25 -> "a fala continuou logo depois"
+                antes > 0.25 -> String.format(ptBR, "tinha alguém falando logo antes: %.0f%%, ruído %.0f", antes * 100, piso)
+                depois > 0.25 -> String.format(ptBR, "a fala continuou logo depois: %.0f%%, ruído %.0f", depois * 100, piso)
                 else -> null
             }
         }
@@ -467,6 +482,16 @@ object Regras {
         companion object {
             const val QUADRO = 0.02
             const val AMOSTRAS_POR_QUADRO = 320 // 20 ms a 16 kHz
+
+            // Coeficientes do passa-alta (biquad, 300 Hz, Q 0,707, 16 kHz), iguais aos da simulação
+            private val HP_W = 2 * Math.PI * 300.0 / 16000.0
+            private val HP_ALFA = Math.sin(HP_W) / (2 * 0.707)
+            private val HP_A0 = 1 + HP_ALFA
+            private val HP_B0 = (1 + Math.cos(HP_W)) / 2 / HP_A0
+            private val HP_B1 = -(1 + Math.cos(HP_W)) / HP_A0
+            private val HP_B2 = (1 + Math.cos(HP_W)) / 2 / HP_A0
+            private val HP_A1 = -2 * Math.cos(HP_W) / HP_A0
+            private val HP_A2 = (1 - HP_ALFA) / HP_A0
         }
     }
 
