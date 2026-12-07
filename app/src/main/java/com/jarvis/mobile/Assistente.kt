@@ -33,7 +33,7 @@ class Assistente(
     private val ptBR = Locale("pt", "BR")
     private val prefs = context.getSharedPreferences("jarvis", Context.MODE_PRIVATE)
     private val acoes = Acoes(context)
-    private val extras = Extras(context)
+    private val extras = Extras(context) { texto -> avisar(texto) }
 
     private var modelo: Model? = null
     private var vigia: Escuta? = null
@@ -103,6 +103,8 @@ class Assistente(
             },
             { e -> aoMostrar("Erro ao preparar o \"Jarvis\": ${e.message}") }
         )
+        // Acompanha a corrida no Pista para avisar cada quilômetro
+        extras.iniciar()
     }
 
     fun pronto(): Boolean = modelo != null && ttsPronto
@@ -197,6 +199,7 @@ class Assistente(
     }
 
     fun encerrar() {
+        extras.parar()
         pausar()
         reconhecedor?.destroy()
         reconhecedor = null
@@ -559,6 +562,22 @@ class Assistente(
         }
     }
 
+    // O JARVIS fala por conta própria (km da corrida, corrida salva), só se estiver livre.
+    // Devolve false se estiver ocupado ou pausado: quem chamou tenta de novo depois.
+    fun avisar(texto: String): Boolean {
+        if (pausado || ocupado || modelo == null) return false
+        ocupado = true
+        rodadas = 0
+        continuarDepois = false
+        pararVigia()
+        pegarFoco()
+        aoMudarEstado(EstadoJarvis.RESPONDENDO)
+        ultimoTexto = "JARVIS: $texto"
+        aoMostrar(ultimoTexto)
+        falar(texto, ID_AVISO)
+        return true
+    }
+
     // Tempo entre terminar de falar e a resposta ficar pronta
     private fun tempo(): String {
         if (inicioPedido == 0L) return ""
@@ -712,7 +731,7 @@ class Assistente(
         tts?.stop()
         VozPremium.parar()
         if (id.startsWith(ID_CHAMADA) || id.startsWith(ID_CONFIRMA) || id.startsWith(ID_GRAVA) ||
-            id.startsWith(ID_TESTE) || acaoDepois != null
+            id.startsWith(ID_TESTE) || id.startsWith(ID_AVISO) || acaoDepois != null
         ) {
             // Pula só a fala: segue para o que vinha depois (ouvir, gravar ou executar o que foi pedido)
             concluirFala(id)
@@ -866,6 +885,7 @@ class Assistente(
         private const val ID_CONFIRMA = "confirma"
         private const val ID_GRAVA = "grava"
         private const val ID_ESPERA = "espera"
+        private const val ID_AVISO = "aviso"
 
         // Conversa contínua: quanto tempo ouvir uma nova pergunta depois da resposta
         private const val ESPERA_CONTINUACAO = 5000L
