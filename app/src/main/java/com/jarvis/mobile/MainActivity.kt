@@ -40,6 +40,8 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -404,6 +406,11 @@ fun PainelVoz(assistente: Assistente, aoFechar: () -> Unit) {
     var selecionada by remember { mutableStateOf(assistente.vozAtual()) }
     var tom by remember { mutableFloatStateOf(assistente.tom()) }
     var velocidade by remember { mutableFloatStateOf(assistente.velocidade()) }
+    // Só a minha voz
+    var cadastrada by remember { mutableStateOf(assistente.vozCadastrada()) }
+    var ligada by remember { mutableStateOf(assistente.vozLigada()) }
+    var exigencia by remember { mutableFloatStateOf(assistente.exigenciaVoz()) }
+    var avisoVoz by remember { mutableStateOf("") }
     val coresSlider = SliderDefaults.colors(thumbColor = Ciano, activeTrackColor = Ciano)
 
     Box(
@@ -418,6 +425,7 @@ fun PainelVoz(assistente: Assistente, aoFechar: () -> Unit) {
                 .fillMaxWidth()
                 .background(Color(0xFF0B1428), RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
                 .pointerInput(Unit) { detectTapGestures { } }
+                .verticalScroll(rememberScrollState())
                 .padding(20.dp)
         ) {
             Text("Voz do JARVIS", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Medium)
@@ -431,7 +439,7 @@ fun PainelVoz(assistente: Assistente, aoFechar: () -> Unit) {
             if (vozes.isEmpty()) {
                 Text("Nenhuma voz em português encontrada.", color = Color(0xFFB8C4D9), fontSize = 14.sp)
             } else {
-                LazyColumn(Modifier.heightIn(max = 260.dp)) {
+                LazyColumn(Modifier.heightIn(max = 220.dp)) {
                     items(vozes) { voz ->
                         Row(
                             Modifier
@@ -477,6 +485,81 @@ fun PainelVoz(assistente: Assistente, aoFechar: () -> Unit) {
                 colors = coresSlider
             )
 
+            // ---------- Só a minha voz ----------
+            Spacer(Modifier.height(8.dp))
+            Text("Só a minha voz", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Medium)
+            Text(
+                when {
+                    !cadastrada -> "Cadastre sua voz para o JARVIS atender só o senhor quando ouvir \"Jarvis\". Fique a uma distância normal do celular e diga \"Jarvis\" 8 vezes."
+                    ligada -> "Ligado: outras vozes que disserem \"Jarvis\" são recusadas."
+                    else -> "Desligado: atende qualquer voz."
+                },
+                color = Color(0xFFB8C4D9), fontSize = 13.sp
+            )
+            if (cadastrada) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Atender só a minha voz", color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = ligada,
+                        onCheckedChange = {
+                            ligada = it
+                            assistente.ligarVoz(it)
+                        },
+                        colors = SwitchDefaults.colors(checkedTrackColor = Ciano)
+                    )
+                }
+                Text(
+                    String.format(java.util.Locale("pt", "BR"), "Exigência: %.2f (mais alta recusa mais; se ele recusar o senhor, baixe um pouco)", exigencia),
+                    color = Color.White, fontSize = 14.sp
+                )
+                Slider(
+                    value = exigencia,
+                    onValueChange = { exigencia = it },
+                    onValueChangeFinished = { assistente.ajustarExigencia(exigencia) },
+                    valueRange = 0.3f..0.9f,
+                    colors = coresSlider
+                )
+            }
+            if (avisoVoz.isNotEmpty()) {
+                Text(avisoVoz, color = Color(0xFFFFB4A9), fontSize = 13.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth()) {
+                Text(
+                    if (cadastrada) "Refazer cadastro" else "Cadastrar minha voz",
+                    color = Ciano,
+                    fontSize = 15.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .border(1.dp, Ciano, RoundedCornerShape(22.dp))
+                        .clickable {
+                            val erro = assistente.cadastrarVoz()
+                            if (erro == null) aoFechar() else avisoVoz = erro
+                        }
+                        .padding(vertical = 12.dp)
+                )
+                if (cadastrada) {
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        "Apagar cadastro",
+                        color = Color.White,
+                        fontSize = 15.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .border(1.dp, Color(0x55FFFFFF), RoundedCornerShape(22.dp))
+                            .clickable {
+                                assistente.apagarVoz()
+                                cadastrada = false
+                                ligada = false
+                                avisoVoz = ""
+                            }
+                            .padding(vertical = 12.dp)
+                    )
+                }
+            }
+
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth()) {
                 Text(
@@ -506,4 +589,4 @@ fun PainelVoz(assistente: Assistente, aoFechar: () -> Unit) {
             }
         }
     }
-}
+}        
