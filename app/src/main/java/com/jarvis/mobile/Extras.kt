@@ -1,8 +1,13 @@
 package com.jarvis.mobile
 
+import android.app.SearchManager
 import android.content.Context
+import android.content.Intent
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import android.view.KeyEvent
 import android.widget.Toast
 import org.json.JSONObject
 
@@ -15,7 +20,7 @@ data class ResultadoExtra(
 )
 
 // Recursos novos ficam aqui, para não mexer no Assistente a cada etapa.
-// Hoje: mensagens do WhatsApp (ler e responder) e a corrida no Pista (comandos e aviso de cada km).
+// Hoje: mensagens do WhatsApp (ler e responder), a corrida no Pista (comandos e aviso de cada km) e a música.
 // avisar = o JARVIS fala sozinho, sem ninguém chamar (devolve false se estiver ocupado)
 class Extras(private val context: Context, private val avisar: (String) -> Boolean) {
 
@@ -23,6 +28,7 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
     private val caixa get() = LeitorNotificacoes.caixa
     private var pedido: Mensagens.Pedido? = null
     private var corrida: Corrida.Acao? = null
+    private var musica: Musica.Pedido? = null
     private var ofertaLeituraAte = 0L // depois de "Quer que eu leia?", um "sim" lê as mensagens
 
     // Este pedido é para os extras? (chamado antes de tratar)
@@ -32,6 +38,8 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
         pedido = null
         corrida = Corrida.entender(fala)
         if (corrida != null) return true
+        musica = Musica.entender(fala)
+        if (musica != null) return true
         if (oferta && Regras.confirmacao(fala) == Regras.Resposta.SIM && Mensagens.entender(fala) == null) {
             pedido = Mensagens.Pedido.Ler(null)
             return true
@@ -44,6 +52,11 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
         corrida?.let { a ->
             corrida = null
             comandoCorrida(a, pronto)
+            return
+        }
+        musica?.let { m ->
+            musica = null
+            pronto(controlarMusica(m))
             return
         }
         val p = pedido ?: return
@@ -166,6 +179,66 @@ class Extras(private val context: Context, private val avisar: (String) -> Boole
                 }
             }
         )
+    }
+
+    // ---------- Música (o app que estiver tocando) ----------
+
+    private val audio get() = context.getSystemService(AudioManager::class.java)
+
+    // Aperta o botão de mídia, como o botão do fone
+    private fun tecla(codigo: Int) {
+        val am = audio ?: return
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, codigo))
+        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, codigo))
+    }
+
+    // Durante a conversa a música já fica pausada pelo JARVIS; tocar, pular e voltar
+    // acontecem quando ele termina de falar (senão a música toca por cima da resposta)
+    private fun controlarMusica(p: Musica.Pedido): ResultadoExtra = when (p) {
+        is Musica.Pedido.Pausar -> {
+            tecla(KeyEvent.KEYCODE_MEDIA_PAUSE)
+            // Garantia: se o app voltar a tocar quando o JARVIS solta o som, pausa de novo
+            ResultadoExtra(Musica.resposta(p), executar = {
+                main.postDelayed({ if (audio?.isMusicActive == true) tecla(KeyEvent.KEYCODE_MEDIA_PAUSE) }, 800L)
+            })
+        }
+        is Musica.Pedido.Tocar -> ResultadoExtra(Musica.resposta(p), executar = {
+            main.postDelayed({ if (audio?.isMusicActive != true) tecla(KeyEvent.KEYCODE_MEDIA_PLAY) }, 600L)
+        })
+        is Musica.Pedido.Proxima -> ResultadoExtra(Musica.resposta(p), executar = { tecla(KeyEvent.KEYCODE_MEDIA_NEXT) })
+        is Musica.Pedido.Anterior -> ResultadoExtra(Musica.resposta(p), executar = { tecla(KeyEvent.KEYCODE_MEDIA_PREVIOUS) })
+        is Musica.Pedido.Aumentar, is Musica.Pedido.Diminuir, is Musica.Pedido.Volume -> {
+            val am = audio
+            if (am == null) ResultadoExtra("Não consegui mudar o volume, senhor.")
+            else {
+                val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                val atual = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                val novo = when (p) {
+                    is Musica.Pedido.Aumentar -> Musica.passo(atual, max, true)
+                    is Musica.Pedido.Diminuir -> Musica.passo(atual, max, false)
+                    is Musica.Pedido.Volume -> Musica.nivel(p.porcento, max)
+                    else -> atual
+                }
+                try {
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, novo, AudioManager.FLAG_SHOW_UI)
+                    ResultadoExtra(Musica.resposta(p, Musica.porcento(am.getStreamVolume(AudioManager.STREAM_MUSIC), max)))
+                } catch (e: Exception) {
+                    ResultadoExtra("O celular não deixou mudar o volume, senhor.")
+                }
+            }
+        }
+        is Musica.Pedido.Buscar -> ResultadoExtra(Musica.resposta(p), executar = {
+            // Pede ao app de música do celular (YouTube Music, Spotify...) para procurar e tocar
+            val busca = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+                .putExtra(SearchManager.QUERY, p.oQue)
+                .putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                context.startActivity(busca)
+            } catch (e: Exception) {
+                avisar("Não encontrei um app de música que aceite busca por voz, senhor.")
+            }
+        })
     }
 
     // ---------- WhatsApp ----------
