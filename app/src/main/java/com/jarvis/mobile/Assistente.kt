@@ -66,7 +66,18 @@ class Assistente(
     // Conversa recente (para a IA lembrar do contexto)
     private val historico = mutableListOf<Pair<String, String>>()
 
+    // Conversa contínua: depois de uma resposta, ouve mais 5 s sem precisar dizer "Jarvis" de novo
+    private var continuarDepois = false
+    private var emContinuacao = false
+    private var rodadas = 0 // no máximo 3 perguntas seguidas sem "Jarvis" (evita conversar com a TV sem parar)
+    private var ultimoTexto = ""
+
+    // Registro de teste: saber se o JARVIS acordou pela voz e se alguém falou depois
+    private var acordouPorVoz = false
+    private var primeiraEscuta = false
+
     fun iniciar() {
+        Registro.iniciar(context.filesDir)
         tts = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 tts?.language = ptBR
@@ -102,8 +113,16 @@ class Assistente(
             return
         }
         // Durante a gravação de um áudio, tocar na barra (ou no fone) termina a gravação
-        if (Gravador.finalizar() || ocupado) return
+        if (Gravador.finalizar()) return
+        // Enquanto ele fala, tocar na barra (ou no fone) interrompe a fala
+        if (ocupado) {
+            interromper()
+            return
+        }
         ocupado = true
+        primeiraEscuta = true
+        acordouPorVoz = false
+        rodadas = 0
         pararVigia()
         pegarFoco()
         aoMudarEstado(EstadoJarvis.RESPONDENDO)
@@ -156,6 +175,8 @@ class Assistente(
         acaoConfirmar = null
         esperandoConfirmacao = false
         gravarDepois = null
+        continuarDepois = false
+        emContinuacao = false
         cancelarEsperaIA()
         escutaAtual++
         desarmarSilencio()
@@ -214,8 +235,16 @@ class Assistente(
         }
         val musica = context.getSystemService(AudioManager::class.java)?.isMusicActive == true
         val decisao = Regras.decidirJarvis(obj.optString("text"), palavras, musica, volume)
+        if (palavras.any { it.palavra == "jarvis" }) {
+            Registro.anotar(Registro.linhaJarvis(System.currentTimeMillis(), decisao.acordar, decisao.motivo, palavras, obj.optString("text"), musica))
+        }
         if (decisao.acordar) {
-            main.post { if (vigia === esta) acordar() }
+            main.post {
+                if (vigia === esta) {
+                    acordar()
+                    acordouPorVoz = true
+                }
+            }
         } else if (decisao.motivo != null) {
             // Mostra por que ignorou, para ajustar se ele estiver recusando o seu "Jarvis"
             main.post { if (vigia === esta && !ocupado) aoMostrar("Ouvi \"Jarvis\", mas ignorei (${decisao.motivo}).") }
@@ -234,17 +263,19 @@ class Assistente(
     private var escutaAtual = 0
     private var guardaSilencio: Runnable? = null
 
-    private fun ouvirComando() {
+    private fun ouvirComando(continuacao: Boolean = false) {
         if (pausado) return
+        emContinuacao = continuacao
         aoMudarEstado(EstadoJarvis.OUVINDO)
         val vez = ++escutaAtual
         val r = reconhecedor ?: criarReconhecedor().also { reconhecedor = it }
         r.setRecognitionListener(object : OuvinteAndroid {
             override fun onReadyForSpeech(params: Bundle?) {
                 if (vez != escutaAtual) return
-                aoMostrar("Pode falar...")
+                // Na conversa contínua a resposta anterior continua na tela
+                aoMostrar(if (emContinuacao) ultimoTexto + "\n\n🎙 Pode continuar falando..." else "Pode falar...")
                 // Ninguém falou: volta a esperar o "Jarvis" logo, sem esperar o Google desistir
-                armarSilencio(vez, Regras.esperaPorFalaMs(esperandoConfirmacao, viaFone))
+                armarSilencio(vez, if (emContinuacao) ESPERA_CONTINUACAO else Regras.esperaPorFalaMs(esperandoConfirmacao, viaFone))
             }
             override fun onBeginningOfSpeech() {
                 // Começou a falar: o Google encerra sozinho quando a fala termina; isto é só a garantia
@@ -265,7 +296,7 @@ class Assistente(
                     usarOffline = false
                     reconhecedor?.destroy()
                     reconhecedor = null
-                    ouvirComando()
+                    ouvirComando(emContinuacao)
                     return
                 }
                 semComando(error)
@@ -276,6 +307,10 @@ class Assistente(
                 val fala = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull().orEmpty()
+                if (primeiraEscuta && acordouPorVoz) Registro.anotar(Registro.linhaEvento(System.currentTimeMillis(), "comando: \"" + fala + "\""))
+                primeiraEscuta = false
+                acordouPorVoz = false
+                emContinuacao = false
                 ultimaFala = fala
                 inicioPedido = System.currentTimeMillis()
                 tratarFala(fala)
@@ -319,6 +354,21 @@ class Assistente(
     private fun semComando(erro: Int) {
         reconhecedor?.destroy()
         reconhecedor = null
+        if (primeiraEscuta && acordouPorVoz) {
+            Registro.anotar(Registro.linhaEvento(System.currentTimeMillis(), "acordou pela voz e ninguém falou depois (possível chamada falsa)"))
+        }
+        primeiraEscuta = false
+        acordouPorVoz = false
+        // Conversa contínua sem nova pergunta: encerra em silêncio, sem mensagem de erro
+        if (emContinuacao) {
+            emContinuacao = false
+            ocupado = false
+            soltarFone()
+            soltarFoco()
+            aoMostrar(ultimoTexto)
+            ouvirPalavra()
+            return
+        }
         // Estava esperando o "sim": avisa em voz alta que cancelou (no fone você não vê a tela)
         if (esperandoConfirmacao) {
             esperandoConfirmacao = false
@@ -374,10 +424,26 @@ class Assistente(
             procurarAtualizacao()
             return
         }
+        // "Jarvis, manda o registro": abre o compartilhar com o registro de teste do "Jarvis"
+        if (Registro.pedeEnviar(fala)) {
+            val texto = Registro.texto()
+            if (texto.isBlank()) {
+                responder("O registro ainda está vazio, senhor.")
+            } else {
+                acaoDepois = { compartilharRegistro(texto) }
+                responder("Abrindo o registro para o senhor enviar.")
+            }
+            return
+        }
+        if (Registro.pedeApagar(fala)) {
+            Registro.apagar()
+            responder("Registro apagado, senhor.")
+            return
+        }
         val local = comandoLocal(fala)
         if (local != null) {
             aoMudarEstado(EstadoJarvis.EXECUTANDO)
-            responder(local)
+            responder(local, continuar = true)
             return
         }
         // Perguntas sobre a corrida em andamento no Pista
@@ -385,7 +451,7 @@ class Assistente(
             aoMudarEstado(EstadoJarvis.EXECUTANDO)
             aoMostrar("Você: $fala\nConsultando o Pista...")
             Pista.consultar(context) { dados ->
-                if (!pausado) responder(Pista.resumo(dados))
+                if (!pausado) responder(Pista.resumo(dados), continuar = dados != null)
             }
             return
         }
@@ -436,7 +502,7 @@ class Assistente(
                         executarAcao(fala, acao, r.dados)
                     } else {
                         guardar(fala, r.texto)
-                        responder(r.texto, r.audio)
+                        responder(r.texto, r.audio, continuar = true)
                     }
                 }
                 .onFailure { erro ->
@@ -524,8 +590,11 @@ class Assistente(
         }
     }
 
-    private fun responder(texto: String, audio: String? = null) {
-        aoMostrar((if (ultimaFala.isBlank()) "JARVIS: $texto" else "Você: $ultimaFala\nJARVIS: $texto") + tempo())
+    // continuar = depois de falar, ouve mais 5 s para uma nova pergunta sem "Jarvis"
+    private fun responder(texto: String, audio: String? = null, continuar: Boolean = false) {
+        continuarDepois = continuar
+        ultimoTexto = (if (ultimaFala.isBlank()) "JARVIS: $texto" else "Você: $ultimaFala\nJARVIS: $texto") + tempo()
+        aoMostrar(ultimoTexto)
         inicioPedido = 0L
         aoMudarEstado(EstadoJarvis.RESPONDENDO)
         falar(texto, ID_RESPOSTA, audio)
@@ -606,11 +675,52 @@ class Assistente(
         } else if (id.startsWith(ID_CHAMADA) || id.startsWith(ID_CONFIRMA)) {
             // pequena pausa para o microfone ser liberado
             main.postDelayed({ ouvirComando() }, 150L)
+        } else if (id.startsWith(ID_RESPOSTA) && continuarDepois && acaoDepois == null && rodadas < MAX_CONTINUACOES) {
+            // Conversa contínua: ouve de novo sem precisar dizer "Jarvis"
+            continuarDepois = false
+            rodadas++
+            main.postDelayed({ if (!pausado) ouvirComando(continuacao = true) }, if (viaFone) 600L else 150L)
         } else if (viaFone) {
             // No fone, o fim da fala ainda está a caminho: espera antes de desligar o microfone do fone
             main.postDelayed({ terminarConversa() }, 1500L)
         } else {
             terminarConversa()
+        }
+    }
+
+    // Tocar na barra (ou no fone) enquanto ele fala: para a fala na hora
+    private fun interromper() {
+        val id = falaPendente ?: return // ouvindo ou pensando: não há fala para interromper
+        if (id.startsWith(ID_ESPERA)) return // "Um momento, senhor": a resposta da IA ainda vem
+        tts?.stop()
+        VozPremium.parar()
+        if (id.startsWith(ID_CHAMADA) || id.startsWith(ID_CONFIRMA) || id.startsWith(ID_GRAVA) ||
+            id.startsWith(ID_TESTE) || acaoDepois != null
+        ) {
+            // Pula só a fala: segue para o que vinha depois (ouvir, gravar ou executar o que foi pedido)
+            concluirFala(id)
+            return
+        }
+        // Resposta comum: cala e ouve uma nova pergunta na hora
+        falaPendente = null
+        guardaFala?.let { main.removeCallbacks(it) }
+        guardaFala = null
+        continuarDepois = false
+        aoMostrar(ultimoTexto)
+        main.postDelayed({ if (!pausado) ouvirComando() }, 150L)
+    }
+
+    // Abre o "compartilhar" do Android com o registro de teste (WhatsApp, e-mail, Telegram...)
+    private fun compartilharRegistro(texto: String) {
+        try {
+            val envio = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "Registro do JARVIS")
+                putExtra(Intent.EXTRA_TEXT, "Registro do JARVIS (versão ${BuildConfig.VERSION_NAME})\n\n" + texto)
+            }
+            context.startActivity(Intent.createChooser(envio, "Enviar o registro").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            aoMostrar("Não consegui abrir o compartilhar: ${e.message}")
         }
     }
 
@@ -740,6 +850,10 @@ class Assistente(
         private const val ID_GRAVA = "grava"
         private const val ID_ESPERA = "espera"
 
+        // Conversa contínua: quanto tempo ouvir uma nova pergunta depois da resposta
+        private const val ESPERA_CONTINUACAO = 5000L
+        private const val MAX_CONTINUACOES = 3
+
         // "Sim, senhor?" na maioria das vezes, para responder rápido
         private val SAUDACOES = listOf("Sim, senhor?", "Sim, senhor?", "Pois não, senhor?")
 
@@ -749,7 +863,7 @@ class Assistente(
             "Como quiser, senhor. Cancelado.", "Não entendi, senhor. Cancelei por segurança.",
             "Não ouvi sua resposta, senhor. Cancelei.", "Não entendi, senhor. Pode repetir?",
             "Pronto, abrindo a nota.", "Cronômetro iniciado.", "Pode deixar, vou lembrar disso.",
-            "Às ordens, senhor."
+            "Às ordens, senhor.", "Abrindo o registro para o senhor enviar.", "Registro apagado, senhor."
         )
     }
 }
