@@ -233,13 +233,29 @@ class Acoes(private val context: Context) {
         )
     }
 
-    // ---------- Lembrete (abre a agenda já preenchida) ----------
+    // ---------- Lembrete: com a permissão da agenda, salva direto depois do "sim";
+    // sem ela, abre a agenda já preenchida para o Ricardo salvar ----------
 
     private fun lembrete(titulo: String, inicio: String): ResultadoAcao {
         val quando = try {
             SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US).parse(inicio)
         } catch (e: Exception) { null } ?: return ResultadoAcao("Para quando é o lembrete?")
         val falaData = SimpleDateFormat("EEEE, d 'de' MMMM, 'às' HH:mm", Locale("pt", "BR")).format(quando)
+        val nome = titulo.ifBlank { "Lembrete" }
+        if (Calendario.podeEscrever(context)) {
+            return ResultadoAcao(
+                fala = "Posso salvar $nome na agenda para $falaData?",
+                confirmarAntes = true,
+                executar = {
+                    val ok = Calendario.criar(context, nome, quando.time, quando.time + 30 * 60 * 1000L)
+                    android.widget.Toast.makeText(
+                        context,
+                        if (ok) "JARVIS: $nome salvo na agenda" else "JARVIS: não consegui salvar na agenda",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                }
+            )
+        }
         return ResultadoAcao(
             fala = "Abrindo a agenda com o lembrete para $falaData. Confira e salve.",
             executar = {
