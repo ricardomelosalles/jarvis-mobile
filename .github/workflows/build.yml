@@ -27,6 +27,12 @@ jobs:
           mkdir -p app/src/main/assets
           mv vosk-model-small-en-us-0.15 app/src/main/assets/model-en-us
           cat /proc/sys/kernel/random/uuid > app/src/main/assets/model-en-us/uuid
+      - name: Baixar modelo da voz (atender só o Ricardo)
+        run: |
+          curl -L -o voz.zip https://alphacephei.com/vosk/models/vosk-model-spk-0.4.zip
+          mkdir voz && unzip -q voz.zip -d voz
+          mv voz/* app/src/main/assets/model-spk
+          echo "spk-0.4" > app/src/main/assets/model-spk/uuid
       - name: Testar as regras do JARVIS
         run: gradle testDebugUnitTest --no-daemon
       - name: Preparar a chave de assinatura
