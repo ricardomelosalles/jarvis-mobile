@@ -217,15 +217,20 @@ object Regras {
     }
 
     // "Jarvis, atualiza" / "procura atualização" / "tem atualização?"
+    // Aceita "atualiza", "atualize", "atualizar", "se atualiza", "pode atualizar", "atualiza o app"...
+    // mas não "atualiza minha agenda" ou "atualiza o placar"
+    private val pedidoAtualizar = Regex(
+        "^(pode |por favor |da pra |consegue )?(se )?(atualiza|atualize|atualizar)( se)?" +
+            "( (o |a )?(app|aplicativo|jarvis|versao|sistema)| voce| agora)?$"
+    )
+
     fun pedeAtualizar(fala: String): Boolean {
         val f = pergunta(fala)
         val palavras = f.split(" ")
-        if (f == "atualiza" || f == "atualize" || f.startsWith("atualiza o ") || f.startsWith("atualiza voce") ||
-            f.startsWith("se atualiza") || f.startsWith("atualize se") || f.startsWith("atualiza se")
-        ) return true
+        if (pedidoAtualizar.matches(f) || f == "atualizacao") return true
         return "atualizacao" in palavras &&
             listOf("tem", "procura", "procure", "verifica", "verifique", "busca", "busque", "instala", "instale",
-                "baixa", "baixe", "existe", "nova", "ha").any { it in palavras }
+                "baixa", "baixe", "existe", "nova", "ha", "faz", "faca").any { it in palavras }
     }
 
     // Só perguntas claras sobre a corrida em andamento vão para o Pista
