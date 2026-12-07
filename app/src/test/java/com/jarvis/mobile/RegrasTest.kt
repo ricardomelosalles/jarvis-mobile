@@ -4,6 +4,7 @@ import com.jarvis.mobile.Regras.ComandoLocal
 import com.jarvis.mobile.Regras.PalavraOuvida
 import com.jarvis.mobile.Regras.Resposta
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 // Testes automáticos: rodam no GitHub a cada build. Se algum falhar, o build fica vermelho
@@ -363,7 +364,28 @@ class RegrasTest {
         }
         // O motivo aparece na tela para ajudar a ajustar
         val d = Regras.decidirJarvis("jarvis", jarvis, false, volume(200.0, 3.2, Triple(2.0, 2.55, 3000.0), Triple(2.55, 3.1, 2800.0)))
-        assertEquals("a fala continuou logo depois", d.motivo)
+        assertEquals("a fala continuou logo depois: 100%, ruído 170", d.motivo)
+    }
+
+    @Test
+    fun ventiladorEVentoNaoPodemParecerFala() {
+        val jarvis = listOf(PalavraOuvida("jarvis", 1.0, 2.0, 2.55))
+        // Ventilador que gira: o ruído subiu de 400 para 1400 antes do "Jarvis"
+        val girando = volume(400.0, 3.2, Triple(0.3, 2.0, 1400.0), Triple(2.0, 2.55, 6000.0), Triple(2.55, 3.2, 1400.0))
+        assertEquals(true, Regras.decidirJarvis("jarvis", jarvis, false, girando).acordar)
+        // Mas conversa de verdade logo antes continua sendo recusada, mesmo com ventilador
+        val conversa = volume(1000.0, 3.2, Triple(1.0, 2.0, 5000.0), Triple(2.0, 2.55, 6000.0))
+        assertEquals(false, Regras.decidirJarvis("jarvis", jarvis, false, conversa).acordar)
+
+        // Passa-alta: ronco grave (vento, 60 Hz) quase some; voz (1 kHz) passa inteira
+        fun nivel(freq: Double): Double {
+            val v = Regras.VolumeOuvido()
+            val som = ShortArray(32000) { (3000 * Math.sin(2 * Math.PI * freq * it / 16000.0)).toInt().toShort() }
+            v.adicionar(som, som.size)
+            return v.media(1.0, 2.0)
+        }
+        assertTrue("vento", nivel(60.0) < 150.0)
+        assertTrue("voz", nivel(1000.0) > 1900.0)
     }
 
     @Test
