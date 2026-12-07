@@ -6,12 +6,15 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import org.vosk.Model
 import org.vosk.Recognizer
+import org.vosk.SpeakerModel
 
 // Ouve o microfone esperando o "Jarvis" (sem internet).
 // Além de passar o som para o reconhecedor, guarda o volume de cada pedacinho de 20 ms:
 // é assim que o JARVIS sabe se o "Jarvis" foi dito sozinho ou se era o pedaço de uma conversa.
+// Com o modelo de voz, cada frase também traz a "impressão da voz" (para reconhecer só o Ricardo).
 class Escuta(
     private val modelo: Model,
+    private val voz: SpeakerModel? = null,
     // Chamado no fundo (fora da tela) a cada frase que o reconhecedor fecha
     private val aoOuvir: (json: String, volume: Regras.VolumeOuvido) -> Unit,
     private val aoErro: (String) -> Unit
@@ -43,6 +46,7 @@ class Escuta(
             val rec = Recognizer(modelo, TAXA.toFloat(), "[\"jarvis\", \"[unk]\"]")
             reconhecedor = rec
             rec.setWords(true)
+            if (voz != null) try { rec.setSpeakerModel(voz) } catch (e: Throwable) {}
             // Fecha a frase 0,25 s depois do fim da fala (o padrão era 0,5 s) e nunca deixa
             // uma frase passar de 4 s (com barulho contínuo ela podia ficar aberta por 20 s)
             try { rec.setEndpointerDelays(5f, 0.25f, 4f) } catch (e: Throwable) {}
