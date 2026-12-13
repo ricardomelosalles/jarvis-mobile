@@ -703,7 +703,7 @@ class Assistente(
     private fun vozPremium(): String? {
         if (premiumFora()) return null
         val v = prefs.getString("voz_premium", VozPremium.vozes.first()) ?: return null
-        return v.takeIf { it in VozPremium.vozes     }
+        return v.takeIf { it in VozPremium.vozes }    }
 
     // A voz premium (Google Cloud) não está ligada no servidor: lembra por 24 h, para não
     // tentar de novo a cada vez que o JARVIS liga (isso atrasava a primeira fala)
@@ -1031,6 +1031,5 @@ class Assistente(
             "Pronto, abrindo a nota.", "Cronômetro iniciado.", "Pode deixar, vou lembrar disso.",
             "Às ordens, senhor.", "Abrindo o registro para o senhor enviar.", "Registro apagado, senhor."
         )
-    } 
+    }
 }
-    
