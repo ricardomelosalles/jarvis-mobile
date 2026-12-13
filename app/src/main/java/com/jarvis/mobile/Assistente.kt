@@ -6,6 +6,7 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -15,7 +16,6 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import org.json.JSONObject
 import org.vosk.Model
-import org.vosk.SpeakerModel
 import org.vosk.android.StorageService
 import java.io.File
 import java.text.SimpleDateFormat
@@ -78,11 +78,8 @@ class Assistente(
     private var acordouPorVoz = false
     private var primeiraEscuta = false
 
-    // Só a voz do Ricardo: modelo da "impressão da voz", perfil cadastrado e cadastro em andamento
-    @Volatile private var modeloVoz: SpeakerModel? = null
-    @Volatile private var perfilVoz: MinhaVoz.Perfil? = MinhaVoz.ler(prefs.getString("voz_perfil", null))
-    @Volatile private var cadastro: MutableList<DoubleArray>? = null
-    private var ultimaRecusa = 0L
+    // Volume da fala: sobe o volume só enquanto o JARVIS fala e devolve o do Ricardo no fim
+    private var volumeGuardado: Triple<Int, Int, Int>? = null // (canal de som, volume antes, volume que o JARVIS pôs)
 
     fun iniciar() {
         Registro.iniciar(context.filesDir)
@@ -105,23 +102,9 @@ class Assistente(
         aoMostrar("Preparando a palavra \"Jarvis\"...")
         StorageService.unpack(context, "model-en-us", "model",
             { m ->
-                // Modelo da "impressão da voz" (só a voz do Ricardo). Se falhar, segue sem ele.
-                Thread {
-                    val v = try {
-                        SpeakerModel(StorageService.sync(context, "model-spk", "model-spk"))
-                    } catch (e: Throwable) {
-                        null
-                    }
-                    main.post {
-                        modeloVoz = v
-                        modelo = m
-                        aoMostrar(
-                            if (v == null && perfilVoz != null && vozLigada()) "Não consegui carregar o reconhecimento da sua voz: por enquanto atendo qualquer voz."
-                            else ""
-                        )
-                        ouvirPalavra()
-                    }
-                }.start()
+                modelo = m
+                aoMostrar("")
+                ouvirPalavra()
             },
             { e -> aoMostrar("Erro ao preparar o \"Jarvis\": ${e.message}") }
         )
@@ -139,11 +122,6 @@ class Assistente(
         }
         // Durante a gravação de um áudio, tocar na barra (ou no fone) termina a gravação
         if (Gravador.finalizar()) return
-        // Durante o cadastro da voz, tocar na barra cancela o cadastro
-        if (cadastro != null) {
-            cancelarCadastro()
-            return
-        }
         // Enquanto ele fala, tocar na barra (ou no fone) interrompe a fala
         if (ocupado) {
             interromper()
@@ -184,9 +162,63 @@ class Assistente(
     }
 
     private fun soltarFoco() {
+        // Primeiro devolve o volume do Ricardo, depois solta a música (senão ela volta alta)
+        restaurarVolume()
         val f = foco ?: return
         foco = null
         context.getSystemService(AudioManager::class.java)?.abandonAudioFocusRequest(f)
+    }
+
+    // ---------- Volume da fala ----------
+    // A fala sai no mesmo volume da música; com a música baixa, a voz ficava baixa.
+    // Enquanto ele fala (a música fica pausada), sobe até o volume escolhido na tela Voz.
+
+    fun volumeFala(): Int = prefs.getInt("volume_fala", 80)
+
+    fun ajustarVolumeFala(porcento: Int) {
+        prefs.edit().putInt("volume_fala", porcento.coerceIn(0, 100)).apply()
+    }
+
+    private fun subirVolume() {
+        val am = context.getSystemService(AudioManager::class.java) ?: return
+        val canal = if (viaFone) AudioManager.STREAM_VOICE_CALL else AudioManager.STREAM_MUSIC
+        try {
+            val max = am.getStreamMaxVolume(canal)
+            val alvo = Musica.nivel(volumeFala(), max)
+            val atual = am.getStreamVolume(canal)
+            if (atual >= alvo) return
+            // Guarda o volume original só uma vez por conversa
+            val antes = volumeGuardado?.takeIf { it.first == canal }?.second ?: run {
+                restaurarVolume()
+                atual
+            }
+            am.setStreamVolume(canal, alvo, 0)
+            volumeGuardado = Triple(canal, antes, alvo)
+        } catch (e: Exception) {}
+    }
+
+    private fun restaurarVolume() {
+        val (canal, antes, posto) = volumeGuardado ?: return
+        volumeGuardado = null
+        try {
+            val am = context.getSystemService(AudioManager::class.java) ?: return
+            // Se o Ricardo mexeu no volume enquanto o JARVIS falava, fica o que ele escolheu
+            if (am.getStreamVolume(canal) == posto) am.setStreamVolume(canal, antes, 0)
+        } catch (e: Exception) {}
+    }
+
+    // Fone Bluetooth ligado: ele "dorme" sem som e corta o começo e o fim das frases
+    private fun fonesBluetooth(): Boolean {
+        val am = context.getSystemService(AudioManager::class.java) ?: return false
+        return try {
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    (Build.VERSION.SDK_INT >= 31 && it.type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+        } catch (e: Exception) {
+            false
+        }
     }
 
     // No modo de voz do fone, a fala precisa sair pelo canal de chamada (senão fica muda)
@@ -245,7 +277,6 @@ class Assistente(
         lateinit var esta: Escuta
         esta = Escuta(
             m,
-            modeloVoz,
             aoOuvir = { json, volume -> verificar(json, volume, esta) },
             aoErro = { erro -> main.post { if (vigia === esta) aoMostrar("Erro no microfone: $erro") } }
         )
@@ -267,30 +298,10 @@ class Assistente(
         }
         val musica = context.getSystemService(AudioManager::class.java)?.isMusicActive == true
         val decisao = Regras.decidirJarvis(obj.optString("text"), palavras, musica, volume)
-        val temJarvis = palavras.any { it.palavra == "jarvis" }
-        // Impressão da voz desta frase (só vem com o modelo de voz carregado)
-        val vetor = obj.optJSONArray("spk")?.let { a -> DoubleArray(a.length()) { a.optDouble(it, 0.0) } }
-        val quadros = obj.optInt("spk_frames", 0)
-        val linha = if (temJarvis) Registro.linhaJarvis(System.currentTimeMillis(), decisao.acordar, decisao.motivo, palavras, obj.optString("text"), musica) else ""
-
-        // Cadastro da voz em andamento: junta as amostras em vez de acordar
-        if (cadastro != null) {
-            if (temJarvis) {
-                Registro.anotar("$linha | cadastro da voz")
-                main.post { if (vigia === esta) amostraVoz(decisao, vetor, quadros) }
-            }
-            return
+        if (palavras.any { it.palavra == "jarvis" }) {
+            Registro.anotar(Registro.linhaJarvis(System.currentTimeMillis(), decisao.acordar, decisao.motivo, palavras, obj.optString("text"), musica))
         }
-
-        val perfil = if (modeloVoz != null && vozLigada()) perfilVoz else null
-        val conferencia = if (decisao.acordar) MinhaVoz.conferir(perfil, vetor, quadros) else null
-        if (temJarvis) {
-            val voz = conferencia?.let { c -> MinhaVoz.textoRegistro(c, perfil) + (if (c.aceita) "" else " | RECUSADO: ${c.motivo}") } ?: ""
-            Registro.anotar(linha + voz)
-        }
-        if (conferencia != null && !conferencia.aceita) {
-            main.post { if (vigia === esta) recusarVoz(conferencia) }
-        } else if (decisao.acordar) {
+        if (decisao.acordar) {
             main.post {
                 if (vigia === esta) {
                     acordar()
@@ -300,94 +311,6 @@ class Assistente(
         } else if (decisao.motivo != null) {
             // Mostra por que ignorou, para ajustar se ele estiver recusando o seu "Jarvis"
             main.post { if (vigia === esta && !ocupado) aoMostrar("Ouvi \"Jarvis\", mas ignorei (${decisao.motivo}).") }
-        }
-    }
-
-    // ---------- Só a voz do Ricardo ----------
-
-    fun vozLigada(): Boolean = prefs.getBoolean("voz_ligada", false)
-    fun vozCadastrada(): Boolean = perfilVoz != null
-    fun exigenciaVoz(): Float = (perfilVoz?.limite ?: 0.5).toFloat()
-
-    fun ligarVoz(ligar: Boolean) {
-        prefs.edit().putBoolean("voz_ligada", ligar && perfilVoz != null).apply()
-    }
-
-    fun ajustarExigencia(valor: Float) {
-        val p = perfilVoz ?: return
-        val novo = MinhaVoz.comLimite(p, valor.toDouble())
-        perfilVoz = novo
-        prefs.edit().putString("voz_perfil", MinhaVoz.salvar(novo)).apply()
-    }
-
-    fun apagarVoz() {
-        cadastro = null
-        perfilVoz = null
-        prefs.edit().remove("voz_perfil").putBoolean("voz_ligada", false).apply()
-        Registro.anotar(Registro.linhaEvento(System.currentTimeMillis(), "cadastro da voz apagado"))
-    }
-
-    // Começa o cadastro: o Ricardo diz "Jarvis" 8 vezes. Devolve o motivo se não der para começar.
-    fun cadastrarVoz(): String? {
-        if (modeloVoz == null) return "O reconhecimento de voz ainda não carregou. Tente de novo em alguns segundos."
-        if (pausado) return "O JARVIS está pausado. Toque na barra para retomar."
-        val lista = mutableListOf<DoubleArray>()
-        cadastro = lista
-        if (!ocupado) ouvirPalavra()
-        aoMostrar("Cadastro da voz: diga \"Jarvis\" ${MinhaVoz.AMOSTRAS} vezes, com uma pausa de 2 segundos entre elas (0 de ${MinhaVoz.AMOSTRAS}). Toque na barra para cancelar.")
-        // Se ficar pela metade, cancela sozinho depois de 2 minutos (senão o "Jarvis" não acordaria mais)
-        main.postDelayed({
-            if (cadastro === lista) {
-                cadastro = null
-                aoMostrar("Cadastro da voz cancelado: passou o tempo. Tente de novo pela tela Voz.")
-            }
-        }, 120_000L)
-        return null
-    }
-
-    fun cancelarCadastro() {
-        if (cadastro == null) return
-        cadastro = null
-        aoMostrar("Cadastro da voz cancelado.")
-    }
-
-    private fun amostraVoz(d: Regras.DecisaoJarvis, vetor: DoubleArray?, quadros: Int) {
-        val lista = cadastro ?: return
-        val valeu = d.acordar && vetor != null && vetor.isNotEmpty() && quadros >= MinhaVoz.QUADROS_MIN
-        if (valeu) lista.add(vetor!!)
-        val n = lista.size
-        val total = MinhaVoz.AMOSTRAS
-        if (n < total) {
-            aoMostrar(
-                if (valeu) "Cadastro da voz: $n de $total. Diga \"Jarvis\" de novo."
-                else "Cadastro da voz: essa não valeu (${d.motivo ?: "não consegui ler a voz"}). Diga \"Jarvis\" de novo ($n de $total)."
-            )
-            return
-        }
-        cadastro = null
-        val p = MinhaVoz.criarPerfil(lista)
-        if (p == null) {
-            aoMostrar("Não consegui montar o cadastro da voz. Tente de novo.")
-            return
-        }
-        perfilVoz = p
-        prefs.edit().putString("voz_perfil", MinhaVoz.salvar(p)).putBoolean("voz_ligada", true).apply()
-        Registro.anotar(Registro.linhaEvento(System.currentTimeMillis(), String.format(ptBR, "voz cadastrada (exigência %.2f)", p.limite)))
-        if (!avisar("Pronto, senhor. Sua voz está cadastrada. A partir de agora, só atendo o senhor.")) {
-            aoMostrar("Voz cadastrada. A partir de agora, só atendo o senhor.")
-        }
-    }
-
-    // Outra voz disse "Jarvis": recusa falando, no máximo uma vez a cada 30 s
-    // (uma TV ou outra pessoa repetindo "Jarvis" não fica recebendo resposta sem parar)
-    private fun recusarVoz(c: MinhaVoz.Conferencia) {
-        val detalhe = c.motivo + (c.nota?.let { String.format(ptBR, ": voz %.2f, exigência %.2f", it, perfilVoz?.limite ?: 0.0) } ?: "")
-        val agora = System.currentTimeMillis()
-        if (!ocupado && agora - ultimaRecusa > 30_000L && avisar("Desculpe, não reconheci a voz. Só atendo o Ricardo.")) {
-                        ultimaRecusa = agora
-            aoMostrar("$ultimoTexto\n($detalhe)")
-        } else if (!ocupado) {
-            aoMostrar("Ouvi \"Jarvis\", mas não reconheci a voz ($detalhe).")
         }
     }
 
@@ -435,7 +358,7 @@ class Assistente(
                 if (usarOffline && (error == 12 || error == 13)) {
                     usarOffline = false
                     reconhecedor?.destroy()
-                    reconhecedor = null
+                                        reconhecedor = null
                     ouvirComando(emContinuacao)
                     return
                 }
@@ -582,6 +505,8 @@ class Assistente(
         }
         // Recursos extras (Extras.kt): mensagens do WhatsApp
         if (extras.entende(fala)) {
+            // "Aumenta o volume" deve partir do volume do Ricardo, não do volume da fala
+            restaurarVolume()
             aoMudarEstado(EstadoJarvis.EXECUTANDO)
             extras.tratar(fala) { r -> if (!pausado) mostrarExtra(fala, r) }
             return
@@ -754,7 +679,7 @@ class Assistente(
                 "Certo, voltei para a voz do celular."
             }
             Regras.pedeTrocarVoz(fala) -> proximaVoz()
-                        Regras.pedeEsquecerConversa(fala) -> {
+            Regras.pedeEsquecerConversa(fala) -> {
                 historico.clear()
                 "Pronto, senhor. Começamos uma conversa nova."
             }
@@ -778,8 +703,7 @@ class Assistente(
     private fun vozPremium(): String? {
         if (premiumFora()) return null
         val v = prefs.getString("voz_premium", VozPremium.vozes.first()) ?: return null
-        return v.takeIf { it in VozPremium.vozes }
-    }
+        return v.takeIf { it in VozPremium.vozes     }
 
     // A voz premium (Google Cloud) não está ligada no servidor: lembra por 24 h, para não
     // tentar de novo a cada vez que o JARVIS liga (isso atrasava a primeira fala)
@@ -806,6 +730,7 @@ class Assistente(
         val id = tipo + (++contadorFalas)
         falaPendente = id
         tts?.stop()
+        subirVolume()
         val voz = vozPremium()
         if (voz != null) {
             VozPremium.falar(context, texto, voz, audio, viaFone) { ok ->
@@ -824,12 +749,19 @@ class Assistente(
             return
         }
         escolherVozDaFala(rapida = id.startsWith(ID_CHAMADA))
-        tts?.speak(texto, TextToSpeech.QUEUE_FLUSH, null, id)
+        val bt = fonesBluetooth()
+        if (bt) {
+            // Meio segundo de silêncio antes: o fone acorda e a frase sai inteira
+            tts?.playSilentUtterance(500L, TextToSpeech.QUEUE_FLUSH, "silencio$id")
+            tts?.speak(texto, TextToSpeech.QUEUE_ADD, null, id)
+        } else {
+            tts?.speak(texto, TextToSpeech.QUEUE_FLUSH, null, id)
+        }
         // Garantia: se o aviso de "terminei de falar" não chegar, segue mesmo assim.
         // A conta é refeita quando a fala realmente começa (no fone ela demora a começar),
         // para nunca cortar uma resposta longa no meio.
         textoFalando = texto
-        armarGuarda(id, Regras.duracaoFalaMs(texto, velocidade()) + (if (viaFone) 4000L else 2000L))
+        armarGuarda(id, Regras.duracaoFalaMs(texto, velocidade()) + (if (viaFone) 4000L else 2000L) + (if (bt) 500L else 0L))
     }
 
     // ---------- Voz do celular mais natural ----------
@@ -900,8 +832,8 @@ class Assistente(
         } else if (id.startsWith(ID_GRAVA)) {
             main.postDelayed({ gravar() }, if (viaFone) 600L else 150L)
         } else if (id.startsWith(ID_CHAMADA) || id.startsWith(ID_CONFIRMA)) {
-            // pequena pausa para o microfone ser liberado
-            main.postDelayed({ ouvirComando() }, 150L)
+            // pequena pausa para o microfone ser liberado (no fone Bluetooth o fim da fala ainda está chegando)
+            main.postDelayed({ ouvirComando() }, if (!viaFone && fonesBluetooth()) 400L else 150L)
         } else if (id.startsWith(ID_RESPOSTA) && continuarDepois && acaoDepois == null && rodadas < MAX_CONTINUACOES) {
             // Conversa contínua: ouve de novo sem precisar dizer "Jarvis"
             continuarDepois = false
@@ -910,6 +842,9 @@ class Assistente(
         } else if (viaFone) {
             // No fone, o fim da fala ainda está a caminho: espera antes de desligar o microfone do fone
             main.postDelayed({ terminarConversa() }, 1500L)
+        } else if (fonesBluetooth()) {
+            // Fone Bluetooth sem o modo de chamada: o fim da fala chega um pouco depois do aviso de "terminei"
+            main.postDelayed({ terminarConversa() }, 600L)
         } else {
             terminarConversa()
         }
@@ -1096,5 +1031,6 @@ class Assistente(
             "Pronto, abrindo a nota.", "Cronômetro iniciado.", "Pode deixar, vou lembrar disso.",
             "Às ordens, senhor.", "Abrindo o registro para o senhor enviar.", "Registro apagado, senhor."
         )
-    }
+    } 
 }
+    
