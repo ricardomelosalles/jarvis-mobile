@@ -523,7 +523,7 @@ object Regras {
             motivo = when {
                 p.conf < minimo -> String.format(ptBR, "confiança %.2f", p.conf)
                 // "garçom", "já vi", "chave": viram "jarvis" curtinho
-                duracao < 0.38 -> String.format(ptBR, "palavra curta, %.2f s", duracao)
+                duracao < 0.47 -> String.format(ptBR, "palavra curta, %.2f s", duracao)
                 duracao > 1.4 -> String.format(ptBR, "palavra longa, %.2f s", duracao)
                 palavras.size != falado.size -> "frase incompleta: ${falado.joinToString(" ")}"
                 (antes != null && p.inicio - antes.fim < 0.3) || (depois != null && depois.inicio - p.fim < 0.3) ->
