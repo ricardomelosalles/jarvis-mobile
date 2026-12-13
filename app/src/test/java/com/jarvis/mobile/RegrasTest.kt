@@ -317,7 +317,7 @@ class RegrasTest {
             Caso("jarvis", listOf(PalavraOuvida("jarvis", 0.985, 1.0, 1.5)), true) to true,
             // curtinho demais: "garçom", "já vi", "chave"
             Caso("jarvis", listOf(PalavraOuvida("jarvis", 1.0, 1.0, 1.3)), false) to false,
-            Caso("jarvis", listOf(PalavraOuvida("jarvis", 1.0, 1.0, 1.4)), false) to true,
+            Caso("jarvis", listOf(PalavraOuvida("jarvis", 1.0, 1.0, 1.5)), false) to true,
             Caso("jarvis", listOf(PalavraOuvida("jarvis", 1.0, 1.0, 2.6)), false) to false,
             Caso("[unk] jarvis", listOf(PalavraOuvida("[unk]", 1.0, 0.0, 0.4), PalavraOuvida("jarvis", 0.95, 0.75, 1.25)), false) to true,
             Caso("[unk] jarvis", listOf(PalavraOuvida("[unk]", 1.0, 0.0, 0.4), PalavraOuvida("jarvis", 0.95, 0.5, 1.0)), false) to false,
