@@ -75,6 +75,7 @@ class JarvisServico : Service() {
         }
 
         if (Painel.assistente == null) {
+            VozPremium.usarHumbertoUmaVez(this)
             Painel.assistente = Assistente(
                 context = this,
                 aoMudarEstado = { Painel.estado = it },
