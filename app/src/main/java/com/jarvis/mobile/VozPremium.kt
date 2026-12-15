@@ -17,10 +17,14 @@ object VozPremium {
 
     fun nomeCompleto(voz: String) = if (voz == "Macerio") "pt-BR-MacerioMultilingualNeural" else "pt-BR-${voz}Neural"
 
+    // Chamado quando o JARVIS inicia.
+    // Sempre: apaga a trava de 24 h ("a voz nova não existe"), para tentar de novo depois de um ajuste no servidor.
     // Uma única vez: a voz da Microsoft (Humberto) vira a voz do JARVIS. Antes a voz nova era a do Google,
     // que nunca chegou a funcionar e deixou o JARVIS na voz do celular.
     fun usarHumbertoUmaVez(context: Context) {
         val prefs = context.getSharedPreferences("jarvis", Context.MODE_PRIVATE)
+        prefs.edit().remove("premium_fora_desde").apply()
+        indisponivel = false
         if (prefs.getBoolean("voz_azure", false)) return
         prefs.edit().putBoolean("voz_azure", true).putString("voz_premium", vozes.first())
             .remove("premium_fora_desde").apply()
