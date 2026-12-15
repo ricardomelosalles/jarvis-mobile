@@ -358,7 +358,7 @@ class Assistente(
                 if (usarOffline && (error == 12 || error == 13)) {
                     usarOffline = false
                     reconhecedor?.destroy()
-                                        reconhecedor = null
+                    reconhecedor = null
                     ouvirComando(emContinuacao)
                     return
                 }
@@ -703,7 +703,8 @@ class Assistente(
     private fun vozPremium(): String? {
         if (premiumFora()) return null
         val v = prefs.getString("voz_premium", VozPremium.vozes.first()) ?: return null
-        return v.takeIf { it in VozPremium.vozes }    }
+        return v.takeIf { it in VozPremium.vozes }
+    }
 
     // A voz premium (Google Cloud) não está ligada no servidor: lembra por 24 h, para não
     // tentar de novo a cada vez que o JARVIS liga (isso atrasava a primeira fala)
@@ -925,26 +926,38 @@ class Assistente(
 
     // ---------- Escolha de voz (tela "Voz" e comando "muda a voz") ----------
 
-    // Vozes do celular (usadas na tela "Voz" e quando a voz premium não está disponível)
-    fun vozes(): List<VozInfo> {
+    // Lista da tela "Voz": primeiro as vozes da Microsoft (Humberto...), depois as do celular
+    fun vozes(): List<VozInfo> =
+        VozPremium.vozes.map { VozInfo(PREFIXO_PREMIUM + it, "$it · voz nova · precisa de internet") } + vozesDoCelular()
+
+    // Vozes do celular (usadas quando a voz nova não está disponível)
+    private fun vozesDoCelular(): List<VozInfo> {
         val lista = try { tts?.voices?.toList() } catch (e: Exception) { null } ?: return emptyList()
         return lista
             .filter { it.locale.language == "pt" && it.locale.country == "BR" }
             .sortedWith(compareBy({ it.isNetworkConnectionRequired }, { it.name }))
             .mapIndexed { i, v ->
-                VozInfo(v.name, "Voz ${i + 1}" + if (v.isNetworkConnectionRequired) " · precisa de internet" else " · offline")
+                VozInfo(v.name, "Voz ${i + 1} do celular" + if (v.isNetworkConnectionRequired) " · precisa de internet" else " · offline")
             }
     }
 
-    // A voz escolhida (não a versão offline usada só no "Sim, senhor?")
-    fun vozAtual(): String? = vozPreferida?.name ?: try { tts?.voice?.name } catch (e: Exception) { null }
+    // A voz marcada na tela "Voz": a voz nova escolhida ou, sem ela, a do celular
+    fun vozAtual(): String? = vozPremium()?.let { PREFIXO_PREMIUM + it } ?: vozDoCelularAtual()
+
+    // A voz do celular escolhida (não a versão offline usada só no "Sim, senhor?")
+    private fun vozDoCelularAtual(): String? = vozPreferida?.name ?: try { tts?.voice?.name } catch (e: Exception) { null }
     fun tom(): Float = prefs.getFloat("tom", 0.8f)
     fun velocidade(): Float = prefs.getFloat("velocidade", 0.95f)
 
-    // Escolher uma voz na tela "Voz" passa a usar a voz do celular
+    // Escolher uma voz na tela "Voz": a voz nova (Humberto...) ou uma voz do celular
     fun escolherVoz(nome: String) {
-        prefs.edit().putString("voz", nome).putString("voz_premium", "").apply()
-        aplicarVoz()
+        if (nome.startsWith(PREFIXO_PREMIUM)) {
+            prefs.edit().putString("voz_premium", nome.removePrefix(PREFIXO_PREMIUM)).apply()
+            aquecerVoz()
+        } else {
+            prefs.edit().putString("voz", nome).putString("voz_premium", "").apply()
+            aplicarVoz()
+        }
         testarVoz()
     }
 
@@ -977,9 +990,9 @@ class Assistente(
     }
 
     private fun proximaVozDoCelular(): String {
-        val lista = vozes()
+        val lista = vozesDoCelular()
         if (lista.size < 2) return "Não encontrei outras vozes em português neste celular."
-        val atual = lista.indexOfFirst { it.nome == vozAtual() }
+        val atual = lista.indexOfFirst { it.nome == vozDoCelularAtual() }
         val nova = lista[(atual + 1) % lista.size]
         prefs.edit().putString("voz", nova.nome).apply()
         aplicarVoz()
@@ -1015,6 +1028,7 @@ class Assistente(
         private const val ID_GRAVA = "grava"
         private const val ID_ESPERA = "espera"
         private const val ID_AVISO = "aviso"
+        private const val PREFIXO_PREMIUM = "nova:"
 
         // Conversa contínua: quanto tempo ouvir uma nova pergunta depois da resposta
         private const val ESPERA_CONTINUACAO = 5000L
