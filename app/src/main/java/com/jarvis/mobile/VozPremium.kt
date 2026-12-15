@@ -9,13 +9,23 @@ import android.os.SystemClock
 import android.util.Base64
 import java.io.File
 
-// Voz neural do Google (Chirp 3 HD), gerada pela função do Supabase.
+// Voz neural da Microsoft (Azure), gerada pela função do Supabase.
 // Frases já faladas ficam guardadas no celular e saem na hora. Se algo falhar, o JARVIS usa a voz do celular.
 object VozPremium {
-    // Vozes masculinas, na ordem do comando "muda a voz"
-    val vozes = listOf("Charon", "Iapetus", "Algenib", "Rasalgethi", "Orus", "Schedar", "Fenrir", "Umbriel")
+    // Vozes masculinas, na ordem do comando "muda a voz" (Humberto é a escolhida do Ricardo)
+    val vozes = listOf("Humberto", "Antonio", "Macerio")
 
-    fun nomeCompleto(voz: String) = "pt-BR-Chirp3-HD-$voz"
+    fun nomeCompleto(voz: String) = if (voz == "Macerio") "pt-BR-MacerioMultilingualNeural" else "pt-BR-${voz}Neural"
+
+    // Uma única vez: a voz da Microsoft (Humberto) vira a voz do JARVIS. Antes a voz nova era a do Google,
+    // que nunca chegou a funcionar e deixou o JARVIS na voz do celular.
+    fun usarHumbertoUmaVez(context: Context) {
+        val prefs = context.getSharedPreferences("jarvis", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("voz_azure", false)) return
+        prefs.edit().putBoolean("voz_azure", true).putString("voz_premium", vozes.first())
+            .remove("premium_fora_desde").apply()
+        indisponivel = false
+    }
 
     // O servidor avisou que a voz não está configurada: não tenta de novo até o JARVIS reiniciar
     @Volatile var indisponivel = false
